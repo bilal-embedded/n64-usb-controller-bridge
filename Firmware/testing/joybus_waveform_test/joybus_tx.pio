@@ -1,0 +1,28 @@
+; joybus_tx.pio — Phase 2: transmit N64 joybus bits, open-drain, TX only.
+;
+; State machine clock MUST be 8 MHz  ->  1 us = 8 cycles, 1 bit = 32 cycles.
+; Open-drain rule: pin OUTPUT value is fixed LOW; we only toggle DIRECTION.
+;   pindirs = 1  -> pin drives LOW
+;   pindirs = 0  -> pin released, external 1k pull-up makes it HIGH
+;
+; One FIFO word = 24 data bits placed in bits 31..8 (MSB first),
+; followed by one controller stop bit (2 us LOW, then release).
+
+.program joybus_tx
+
+    pull block            ; wait for a word from the CPU
+    set x, 23             ; 24 bits to send
+bitloop:
+    out y, 1              ; (1 cy) next bit, MSB first
+    jmp !y do_zero        ; (1 cy)
+do_one:
+    set pindirs, 1 [7]    ; drive LOW  8 cy = 1 us
+    set pindirs, 0 [19]   ; release, HIGH 20 cy
+    jmp bit_done          ; (1 cy)   total window = 32 cy = 4 us
+do_zero:
+    set pindirs, 1 [23]   ; drive LOW 24 cy = 3 us
+    set pindirs, 0 [4]    ; release, HIGH 5 cy
+bit_done:
+    jmp x-- bitloop       ; (1 cy)   total window = 32 cy = 4 us
+    set pindirs, 1 [15]   ; stop bit: LOW 16 cy = 2 us
+    set pindirs, 0        ; release; program wraps to pull
