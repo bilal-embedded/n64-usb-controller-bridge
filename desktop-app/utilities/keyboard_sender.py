@@ -17,8 +17,12 @@ N64 state bit layout (dev plan Part A.4.4):
   byte0: A  B  Z  Start  D-Up  D-Down  D-Left  D-Right   (A = bit7)
   byte1: Rst 0  L  R     C-Up  C-Down  C-Left  C-Right
 """
-
+from pathlib import Path
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import time
 import pygame
 from n64_link import N64Link
 

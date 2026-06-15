@@ -1,5 +1,10 @@
+from pathlib import Path
 import sys
 import time
+
+# Allow this subfolder script to import modules from desktop-app.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from n64_link import N64Link
 
 if len(sys.argv) < 6:

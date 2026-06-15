@@ -35,13 +35,22 @@ DSLogic Plus verification
 
 ## Repository Structure
 
-* `Firmware/firmware-bridge/` — Pico bridge firmware
-* `Firmware/firmware-fake-console/` — reserved for simulated N64 console firmware
-* `Firmware/testing/` — individual firmware and hardware validation projects
-* `desktop-app/` — Python keyboard/controller input and serial communication tools
-* `tools/` — automated Joybus waveform decoder
-* `captures/` — DSLogic screenshots and CSV validation captures
-* `datasheets & helping doc/` — hardware datasheets and supporting documentation
+* `Firmware/firmware-bridge/` — Raspberry Pi Pico bridge firmware
+* `Firmware/firmware-fake-console/` — reserved for the simulated N64 console firmware
+* `Firmware/testing/` — isolated Pico firmware and hardware validation projects
+* `desktop-app/` — main Python desktop mapping application
+
+  * `gui_main.py` — PySide6 graphical interface and 60 Hz application loop
+  * `mapping_model.py` — input-binding and N64 state-generation logic
+  * `input_poller.py` — USB gamepad input reader
+  * `n64_link.py` — PC-to-Pico serial packet builder and communication layer
+  * `profiles/` — saved controller-mapping profiles
+  * `tests/` — automated and hardware-assisted desktop application tests
+  * `utilities/` — command-line input and fixed-state debugging tools
+* `tools/` — DSView CSV Joybus waveform decoder
+* `captures/` — logic-analyzer captures, screenshots, latency results, and validation evidence
+* `datasheets & helping doc/` — hardware datasheets and supporting project documentation
+
 
 ## Hardware Used
 
@@ -72,6 +81,83 @@ The automated 32-bit validation sweep successfully decoded:
 * `00 00 AF 00` — Analog stick X −81
 
 All captured Joybus pulse widths passed the configured timing tolerances.
+
+## GUI v1.1 and Full-Chain Validation
+
+The desktop mapping GUI has been implemented and validated.
+
+Completed GUI features include:
+
+* Click-to-bind mapping for keyboard and USB gamepad inputs
+* Configurable N64 button and analog-stick mappings
+* JSON mapping profile save and load
+* COM-port selection and Pico connect/disconnect support
+* Live four-byte N64 controller-state display
+* Separate Pico controller-state and communication-health displays
+* Automatic clearing of held keyboard keys when the GUI loses focus, preventing stuck controller inputs
+
+### Automated Mapping Tests
+
+The mapping logic is covered by automated hardware-free unit tests.
+
+Test result:
+
+* 14 tests passed
+* 0 tests failed
+
+The tests cover:
+
+* N64 button bit positions
+* Multiple simultaneous button presses
+* Analog stick positive and negative movement
+* Two's-complement negative values
+* Analog Y-axis inversion
+* Stick deadzone handling
+* Digital keyboard-to-stick mapping
+* Stick output clamping to ±81
+
+### PC-to-Pico Latency
+
+The PC-to-Pico-to-PC round-trip latency was measured using immediate state-change acknowledgements from the Pico.
+
+Measured result:
+
+- Minimum: 0.91 ms
+- Median: 2.53 ms
+- 95th percentile: 3.13 ms
+- Maximum: 4.00 ms
+
+This is a round-trip measurement. The actual one-way PC-to-Pico Joybus output latency is lower than the measured median.
+
+### GUI-to-Joybus Full-Chain Verification
+
+The complete GUI-to-wire data path was verified using the N64 A button:
+
+```text
+Keyboard Space
+→ GUI input binding
+→ N64 state 80 00 00 00
+→ COBS + CRC16 USB serial packet
+→ Raspberry Pi Pico
+→ RP2040 PIO Joybus waveform
+→ DSLogic Plus capture
+→ Automated CSV waveform decoder
+```
+
+Decoder result:
+
+```text
+Burst 0: 32 bits -> 80 00 00 00
+```
+
+Measured pulse timing:
+
+* 1-bit LOW: 1.00 µs
+* 0-bit LOW: 3.00 µs
+* Stop-bit LOW: 2.02 µs
+
+All waveform pulses passed the configured timing tolerance.
+
 
 ## Next Development Phase
 
