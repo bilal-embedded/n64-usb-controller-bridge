@@ -9,13 +9,13 @@ Implements the official ChipVista N64 bridge serial spec (summary in dev plan Pa
 Decoded frame layout used here:
   MAGIC      2B  'U' 'P'
   VERSION    1B  0x01
-  HEADER_LEN 1B  10 (bytes from MAGIC through PAYLOAD_LEN)
+  HEADER_LEN 1B  12 (bytes from MAGIC through PAYLOAD_LEN)
   MSG_TYPE   1B  0x10 = ControllerState
   FLAGS      1B  0x00
   CONSOLE_ID 1B  0x01 = N64
   PORT_ID    1B  0x00..0x03
-  SEQ        1B  rolling counter
-  PAYLOAD_LEN 1B
+  SEQ        2B  uint16 little-endian rolling counter
+  PAYLOAD_LEN 2B uint16 little-endian
   PAYLOAD    nB
   CRC16      2B  big-endian, over MAGIC..PAYLOAD
 
@@ -62,13 +62,15 @@ def build_frame(msg_type: int, port: int, payload: bytes, seq: int) -> bytes:
     header = bytes([
         ord('U'), ord('P'),      # MAGIC
         0x01,                    # VERSION
-        10,                      # HEADER_LEN
+        12,                      # HEADER_LEN
         msg_type,
         0x00,                    # FLAGS
         CONSOLE_N64,
         port & 0x03,
         seq & 0xFF,
+        (seq >> 8) & 0xFF,
         len(payload) & 0xFF,
+        (len(payload) >> 8) & 0xFF,
     ])
     body = header + payload
     crc = crc16_ccitt(body)
@@ -93,7 +95,7 @@ class N64Link:
             stick_y & 0xFF,
         ])
         self.ser.write(build_frame(MSG_CONTROLLER_STATE, port, payload, self.seq))
-        self.seq = (self.seq + 1) & 0xFF
+        self.seq = (self.seq + 1) & 0xFFFF
 
     def read_debug(self) -> str:
         """Bridge prints human-readable status lines back; show them."""

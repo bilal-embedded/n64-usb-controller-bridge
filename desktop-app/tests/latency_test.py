@@ -38,7 +38,7 @@ print("Measuring 200 round trips...")
 for i in range(205):
     b1, b2, x, y = states[i % 2]
     frame = build_frame(MSG_CONTROLLER_STATE, 0, bytes([b1, b2, x & 0xFF, y & 0xFF]), seq)
-    seq = (seq + 1) & 0xFF
+    seq = (seq + 1) & 0xFFFF
 
     ser.reset_input_buffer()
     t0 = time.perf_counter()

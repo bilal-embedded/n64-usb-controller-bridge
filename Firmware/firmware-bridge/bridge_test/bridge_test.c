@@ -47,7 +47,8 @@ static int cobs_decode(const uint8_t *in, int len, uint8_t *out) {
 static void handle_frame(const uint8_t *f, int len) {
     if (len < 12 || f[0] != MAGIC0 || f[1] != MAGIC1) { pkt_bad++; return; }
     uint8_t hlen = f[3];
-    uint8_t plen = f[9];
+    if (hlen != 12 || len < hlen + 2) { pkt_bad++; return; }
+    uint16_t plen = (uint16_t)f[10] | ((uint16_t)f[11] << 8);
     if (len != hlen + plen + 2) { pkt_bad++; return; }
 
     uint16_t rx_crc = ((uint16_t)f[len - 2] << 8) | f[len - 1];
