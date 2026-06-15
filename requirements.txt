@@ -1,0 +1,7 @@
+# Desktop app runtime dependencies
+PySide6
+pygame-ce
+pyserial
+
+# Desktop/unit test tooling
+pytest
