@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import json
 
-STICK_MAX = 81          # real-hardware clamp (dev plan A.4.4)
+STICK_MAX = 80          # real-hardware clamp (dev plan A.4.4)
 DEADZONE = 0.08
 DIGITAL_THRESHOLD = 0.5  # analog source treated as "pressed" beyond this
 

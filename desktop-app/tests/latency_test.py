@@ -1,44 +1,42 @@
 """
-latency_test.py - measures PC->Pico->PC round-trip latency.
+latency_test.py - measures PC->Pico->PC round-trip latency (spec-exact frames).
 
-Requires bridge_test.c v2 (the one that prints "CHG p0=..." on change).
-CLOSE the GUI first - only this script may talk to the Pico during the test.
+Requires bridge_test.c v3 and runs from desktop-app/. CLOSE the GUI first -
+only one program may hold the COM port. If this file lives in tests/, the
+sys.path line lets it import n64_link from the parent desktop-app folder.
 
-Run:  py -3.13 latency_test.py COM29
-
-What it measures: time from "PC writes a changed-state packet" to "PC reads
-the Pico's CHG acknowledgement". This is ROUND TRIP and includes USB latency
-in BOTH directions plus the Pico's USB flush, so the real one-way
-keypress->wire latency that matters for gaming is LESS than these numbers.
-Treat the result as a pessimistic upper bound.
+Round trip = PC writes a changed INPUT_STATE -> Pico processes -> Pico prints
+its CHG line -> PC reads it. Includes USB in both directions, so the one-way
+keypress->wire latency that matters for gaming is LOWER than these numbers.
 """
 
 from pathlib import Path
 import sys
-import time
-import serial
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from n64_link import build_frame, MSG_CONTROLLER_STATE
+import time
+import serial
+from n64_link import build_frame, build_input_state, MSG_INPUT_STATE
 
 if len(sys.argv) < 2:
     print("Usage: py -3.13 latency_test.py COMxx")
     sys.exit(1)
 
 ser = serial.Serial(sys.argv[1], 115200, timeout=0.3)
-time.sleep(2.0)                 # let the Pico settle after USB (re)connect
+time.sleep(2.0)
 ser.reset_input_buffer()
 
-states = [(0x00, 0, 0, 0), (0x80, 0, 0, 0)]   # alternate: nothing <-> A
+states = [(0x00, 0x00), (0x80, 0x00)]   # alternate: nothing <-> A
 samples = []
 seq = 0
 
 print("Measuring 200 round trips...")
 for i in range(205):
-    b1, b2, x, y = states[i % 2]
-    frame = build_frame(MSG_CONTROLLER_STATE, 0, bytes([b1, b2, x & 0xFF, y & 0xFF]), seq)
-    seq = (seq + 1) & 0xFF
+    b1, b2 = states[i % 2]
+    payload = build_input_state(connected=1, buttons1=b1, buttons2=b2,
+                                stick_x=0, stick_y=0)
+    frame = build_frame(MSG_INPUT_STATE, 0, payload, seq)
+    seq = (seq + 1) & 0xFFFF
 
     ser.reset_input_buffer()
     t0 = time.perf_counter()
@@ -48,24 +46,23 @@ for i in range(205):
     while True:
         ch = ser.read(1)
         if not ch:
-            break                      # timeout
+            break
         if ch == b"\n":
             break
         line += ch
     t1 = time.perf_counter()
 
-    if line.startswith(b"CHG") and i >= 5:    # skip 5 warmup iterations
+    if line.startswith(b"CHG") and i >= 5:
         samples.append((t1 - t0) * 1000.0)
     time.sleep(0.03)
 
 if not samples:
-    print("No CHG responses. Is bridge_test.c v2 flashed? Is the GUI closed?")
+    print("No CHG responses. Is bridge_test.c v3 flashed? Is the GUI closed?")
     sys.exit(1)
 
 samples.sort()
 n = len(samples)
-def pct(p): return samples[min(n - 1, int(p * n))]
-
+def pct(pp): return samples[min(n - 1, int(pp * n))]
 print(f"\nRound-trip latency over {n} samples (milliseconds):")
 print(f"  min    = {samples[0]:.2f}")
 print(f"  median = {pct(0.50):.2f}")
