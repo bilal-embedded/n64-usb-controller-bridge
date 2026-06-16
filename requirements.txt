@@ -3,3 +3,5 @@ PySide6==6.11.1
 pygame==2.6.1
 pyserial==3.5
 
+# Desktop/unit test tooling
+pytest==9.1.0
