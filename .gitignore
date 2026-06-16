@@ -31,6 +31,7 @@ compile_commands.json
 # Local environment and logs
 .env
 .env.*
+!.env.example
 *.log
 
 # OS/editor noise
