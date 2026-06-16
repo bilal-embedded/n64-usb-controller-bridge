@@ -26,7 +26,7 @@ import time
 import pygame
 from n64_link import N64Link
 
-STICK_MAX = 81   # real N64 stick range; do not send +/-127
+STICK_MAX = 80   # real N64 stick range; do not send +/-127
 
 # (pygame key, byte_index, bit_mask)
 MAPPING = [

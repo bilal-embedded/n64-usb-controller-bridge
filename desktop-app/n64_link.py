@@ -1,34 +1,65 @@
 """
-n64_link.py - Serial protocol module: COBS framing + CRC16-CCITT.
-Implements the official ChipVista N64 bridge serial spec (summary in dev plan Part F).
+n64_link.py - desktop-side serial transport for the N64 USB Bridge.
+Implements the official Serial Packet Format Specification (Deliverable 1).
 
-!!! VERIFY against the official 11-page spec document: field order, sizes,
-!!! and the CRC16 init value (this file uses poly 0x1021, init 0xFFFF).
-!!! If the spec differs, change THIS file - the spec wins.
+Raw frame layout BEFORE COBS encoding (spec section 1.3):
+  off 0-1    magic        'U','P'  (0x55, 0x50)
+  off 2      version      0x01
+  off 3      header_len   12  (excludes CRC)
+  off 4      msg_type     see MSG_* below
+  off 5      flags        bit0 = ACK requested; bits1-7 reserved (0)
+  off 6      console_id   0x01 = N64
+  off 7      port_id      0-3, or 255 = global
+  off 8-9    seq          uint16 little-endian
+  off 10-11  payload_len  uint16 little-endian
+  off 12..   payload
+  last 2     crc16        CRC16-CCITT over header+payload
+On the wire: COBS(frame) + 0x00 delimiter.
 
-Decoded frame layout used here:
-  MAGIC      2B  'U' 'P'
-  VERSION    1B  0x01
-  HEADER_LEN 1B  10 (bytes from MAGIC through PAYLOAD_LEN)
-  MSG_TYPE   1B  0x10 = ControllerState
-  FLAGS      1B  0x00
-  CONSOLE_ID 1B  0x01 = N64
-  PORT_ID    1B  0x00..0x03
-  SEQ        1B  rolling counter
-  PAYLOAD_LEN 1B
-  PAYLOAD    nB
-  CRC16      2B  big-endian, over MAGIC..PAYLOAD
-
-On the wire: COBS-encoded, terminated with one 0x00 delimiter byte.
+ASSUMPTIONS the spec does not pin down (these MUST match the firmware byte-for-byte;
+both constants are mirrored in bridge_test.c):
+  - CRC16-CCITT: polynomial 0x1021, initial value 0xFFFF.
+  - CRC is transmitted little-endian.
+  If the official reference implementation defines these differently,
+  change them in n64_link.py AND the firmware together.
 """
 
+import struct
 import serial
 
-MSG_CONTROLLER_STATE = 0x10
+# --- constants (spec sections 1.4 / 1.5) ---
+MAGIC = b"UP"
+VERSION = 0x01
+HEADER_LEN = 12
+
+MSG_HELLO             = 0x01
+MSG_HELLO_RESP        = 0x81
+MSG_HEARTBEAT         = 0x02
+MSG_HEARTBEAT_RESP    = 0x82
+MSG_INPUT_STATE       = 0x10
+MSG_PAK_MOUNT         = 0x20
+MSG_PAK_UPLOAD_CHUNK  = 0x21
+MSG_PAK_DIRTY_REQUEST = 0x22
+MSG_PAK_DIRTY_CHUNK   = 0x23
+MSG_PAK_FLUSH_ACK     = 0x24
+MSG_RUMBLE_STATE      = 0x30
+MSG_ERROR             = 0x7F
+
+# backward-compatible alias (older scripts imported this name)
+MSG_CONTROLLER_STATE = MSG_INPUT_STATE
+
 CONSOLE_N64 = 0x01
+PORT_GLOBAL = 255
+FLAG_ACK_REQUESTED = 0x01
+
+ACC_NONE = 0
+ACC_CONTROLLER_PAK = 1
+ACC_RUMBLE_PAK = 2
+
+STICK_LIMIT = 80   # spec 1.6.1: desktop clamps to -80..+80 before transmission
 
 
-def crc16_ccitt(data: bytes, crc: int = 0xFFFF) -> int:
+def crc16_ccitt(data, crc=0xFFFF):
     for b in data:
         crc ^= b << 8
         for _ in range(8):
@@ -39,7 +70,7 @@ def crc16_ccitt(data: bytes, crc: int = 0xFFFF) -> int:
     return crc
 
 
-def cobs_encode(data: bytes) -> bytes:
+def cobs_encode(data):
     out = bytearray()
     block = bytearray()
     for b in data:
@@ -58,44 +89,74 @@ def cobs_encode(data: bytes) -> bytes:
     return bytes(out)
 
 
-def build_frame(msg_type: int, port: int, payload: bytes, seq: int) -> bytes:
-    header = bytes([
-        ord('U'), ord('P'),      # MAGIC
-        0x01,                    # VERSION
-        10,                      # HEADER_LEN
-        msg_type,
-        0x00,                    # FLAGS
-        CONSOLE_N64,
-        port & 0x03,
-        seq & 0xFF,
-        len(payload) & 0xFF,
-    ])
-    body = header + payload
+def build_frame(msg_type, port, payload, seq, flags=0, console_id=CONSOLE_N64):
+    """Assemble one spec frame, COBS-encode it, append the 0x00 delimiter."""
+    header = struct.pack(
+        "<2sBBBBBBHH",
+        MAGIC, VERSION, HEADER_LEN, msg_type, flags, console_id,
+        port & 0xFF, seq & 0xFFFF, len(payload) & 0xFFFF,
+    )
+    body = header + bytes(payload)
     crc = crc16_ccitt(body)
-    frame = body + bytes([(crc >> 8) & 0xFF, crc & 0xFF])
-    return cobs_encode(frame) + b'\x00'   # COBS + delimiter
+    frame = body + struct.pack("<H", crc)     # CRC little-endian (see ASSUMPTIONS)
+    return cobs_encode(frame) + b"\x00"
+
+
+def _clamp_stick(v):
+    return max(-STICK_LIMIT, min(STICK_LIMIT, int(v)))
+
+
+def build_input_state(connected, buttons1, buttons2, stick_x, stick_y,
+                      accessory_mode=ACC_NONE):
+    """8-byte INPUT_STATE payload (spec 1.6.1).
+
+    buttons1 = N64 button byte 0 (A, B, Z, Start, D-pad)   <- A is 0x80
+    buttons2 = N64 button byte 1 (L, R, C-buttons)
+
+    The 'buttons' field is a 16-bit LITTLE-ENDIAN value. Convention: byte 0 is
+    the HIGH byte (it is transmitted first / MSB-first on the N64 wire, per
+    spec 2.4.2). So buttons16 = (buttons1 << 8) | buttons2, and little-endian
+    serialization places buttons2 (low byte) at the lower payload offset.
+    The firmware reverses this exactly.
+    """
+    buttons16 = ((buttons1 & 0xFF) << 8) | (buttons2 & 0xFF)
+    return struct.pack(
+        "<BHbbBH",
+        1 if connected else 0,        # connected
+        buttons16,                    # buttons, 16-bit LE
+        _clamp_stick(stick_x),        # stick_x  int8
+        _clamp_stick(stick_y),        # stick_y  int8
+        accessory_mode & 0xFF,        # accessory_mode
+        0,                            # reserved (2 bytes, must be 0)
+    )
 
 
 class N64Link:
-    """Serial transport to the bridge Pico."""
+    """Serial transport to the bridge Pico (USB CDC)."""
 
-    def __init__(self, com_port: str):
-        # baudrate is ignored by USB CDC but pyserial requires one
+    def __init__(self, com_port):
         self.ser = serial.Serial(com_port, 115200, timeout=0)
         self.seq = 0
 
-    def send_state(self, port: int, buttons1: int, buttons2: int,
-                   stick_x: int, stick_y: int):
-        payload = bytes([
-            buttons1 & 0xFF,
-            buttons2 & 0xFF,
-            stick_x & 0xFF,   # int8 -> raw byte (two's complement)
-            stick_y & 0xFF,
-        ])
-        self.ser.write(build_frame(MSG_CONTROLLER_STATE, port, payload, self.seq))
-        self.seq = (self.seq + 1) & 0xFF
+    def _next_seq(self):
+        s = self.seq
+        self.seq = (self.seq + 1) & 0xFFFF
+        return s
 
-    def read_debug(self) -> str:
-        """Bridge prints human-readable status lines back; show them."""
+    def send_input_state(self, port, connected, buttons1, buttons2,
+                         stick_x, stick_y, accessory_mode=ACC_NONE):
+        payload = build_input_state(connected, buttons1, buttons2,
+                                    stick_x, stick_y, accessory_mode)
+        self.ser.write(build_frame(MSG_INPUT_STATE, port, payload, self._next_seq()))
+
+    def send_hello(self):
+        self.ser.write(build_frame(MSG_HELLO, PORT_GLOBAL, b"",
+                                   self._next_seq(), flags=FLAG_ACK_REQUESTED))
+
+    # --- backward-compatible shim: existing GUI and senders call send_state ---
+    def send_state(self, port, buttons1, buttons2, stick_x, stick_y):
+        self.send_input_state(port, True, buttons1, buttons2, stick_x, stick_y)
+
+    def read_debug(self):
         n = self.ser.in_waiting
         return self.ser.read(n).decode(errors="replace") if n else ""
