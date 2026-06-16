@@ -1,20 +1,6 @@
-"""
-test_mapping_model.py - hardware-free unit tests for the mapping brain.
+import pytest
 
-Run from desktop-app/:   py -3.13 test_mapping_model.py
-
-Needs NO Pico, NO analyzer, NO gamepad. It feeds synthetic input snapshots
-into MappingModel.build_state() and checks the 4-byte N64 state is correct,
-including bit positions, the analog Y inversion, two's-complement negatives,
-deadzone, and the +/-80 clamp.
-"""
-
-from pathlib import Path
-import sys
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from mapping_model import MappingModel, STICK_MAX
+from mapping_model import MappingModel, N64_BUTTONS, STICK_MAX
 
 
 def kb_snap(*keycodes):
@@ -30,60 +16,147 @@ def byte(v):
     return v & 0xFF
 
 
-passed = failed = 0
-def check(name, got, want):
-    global passed, failed
-    if got == want:
-        passed += 1
-        print(f"  PASS  {name}: {got}")
-    else:
-        failed += 1
-        print(f"  FAIL  {name}: got {got}, want {want}")
+@pytest.mark.parametrize("button_name,expected_byte,expected_mask", [
+    (name, byte_index, mask) for name, (byte_index, mask) in N64_BUTTONS.items()
+])
+def test_each_n64_button_bit_position(button_name, expected_byte, expected_mask):
+    model = MappingModel()
+    model.bindings = {button_name: "kb:65"}
+
+    buttons_0, buttons_1, _, _ = model.build_state(kb_snap(65))
+    expected = [0, 0]
+    expected[expected_byte] = expected_mask
+
+    assert (buttons_0, buttons_1) == tuple(expected)
 
 
-# ---- buttons: each maps to the right byte and bit ----
-m = MappingModel()
-m.bindings = {"A": "kb:65", "Start": "kb:66", "L": "kb:67", "C-Right": "kb:68"}
+def test_multiple_buttons_across_both_bytes():
+    model = MappingModel()
+    model.bindings = {
+        "A": "kb:65",
+        "Start": "kb:66",
+        "L": "kb:67",
+        "C-Right": "kb:68",
+    }
 
-check("A pressed -> 80 00", m.build_state(kb_snap(65))[:2], (0x80, 0x00))
-check("Start pressed -> 10 00", m.build_state(kb_snap(66))[:2], (0x10, 0x00))
-check("L pressed -> 00 20", m.build_state(kb_snap(67))[:2], (0x00, 0x20))
-check("C-Right pressed -> 00 01", m.build_state(kb_snap(68))[:2], (0x00, 0x01))
-check("nothing pressed -> 00 00", m.build_state(kb_snap())[:2], (0x00, 0x00))
-check("A+Start together -> 90 00", m.build_state(kb_snap(65, 66))[:2], (0x90, 0x00))
+    assert model.build_state(kb_snap(65, 66, 67, 68))[:2] == (0x90, 0x21)
 
-# ---- analog stick X: full right / full left, with two's-complement byte ----
-m2 = MappingModel()
-m2.bindings = {"Stick X axis": "joy0:axis0"}
-x_right = m2.build_state(joy_snap(axes=[1.0, 0.0]))[2]
-x_left = m2.build_state(joy_snap(axes=[-1.0, 0.0]))[2]
-check("stick full right -> +80", x_right, STICK_MAX)
-check("stick full left  -> -80", x_left, -STICK_MAX)
-check("left as byte -> 0xB0", byte(x_left), 0xB0)   # matches sweep test 6
 
-# ---- analog Y inversion: SDL up = -1.0 must become N64 up = +80 ----
-m3 = MappingModel()
-m3.bindings = {"Stick Y axis": "joy0:axis1"}
-y_up = m3.build_state(joy_snap(axes=[0.0, -1.0]))[3]
-check("SDL up (-1) -> N64 up (+80)", y_up, STICK_MAX)
+def test_no_bindings_return_neutral_state():
+    assert MappingModel().build_state(kb_snap(65)) == (0, 0, 0, 0)
 
-# ---- deadzone: tiny axis value reads as centered ----
-y_dead = m3.build_state(joy_snap(axes=[0.0, 0.05]))[3]
-check("0.05 inside deadzone -> 0", y_dead, 0)
 
-# ---- digital stick direction via keyboard ----
-m4 = MappingModel()
-m4.bindings = {"Stick X+": "kb:68", "Stick Y+": "kb:87"}   # D, W
-check("D held -> stick X +80", m4.build_state(kb_snap(68))[2], STICK_MAX)
-check("W held -> stick Y +80", m4.build_state(kb_snap(87))[3], STICK_MAX)
+@pytest.mark.parametrize("source", [
+    "not-a-source",
+    "joyx:btn0",
+    "joy0:btn99",
+    "joy0:axis99:+",
+    "joy0:hat99:up",
+])
+def test_unknown_or_out_of_range_sources_are_ignored(source):
+    model = MappingModel()
+    model.bindings = {"A": source, "Stick X axis": source, "Stick X+": source}
+    snap = joy_snap(axes=[1.0], buttons=[0], hats=[(0, 0)])
 
-# ---- clamp never exceeds +/-80 even if math overshoots ----
-m5 = MappingModel()
-m5.bindings = {"Stick X axis": "joy0:axis0"}
-x_over = m5.build_state(joy_snap(axes=[2.0, 0.0]))[2]   # impossible 2.0, must clamp
-check("over-range clamps to +80", x_over, STICK_MAX)
+    assert model.build_state(snap) == (0, 0, 0, 0)
 
-print(f"\n{passed} passed, {failed} failed")
-if failed:
-    raise SystemExit(1)
-print("ALL MAPPING TESTS PASSED")
+
+@pytest.mark.parametrize("direction,hat,expected", [
+    ("up", (0, 1), (0x80, 0)),
+    ("down", (0, -1), (0x80, 0)),
+    ("left", (-1, 0), (0x80, 0)),
+    ("right", (1, 0), (0x80, 0)),
+])
+def test_hat_directions_map_to_digital_controls(direction, hat, expected):
+    model = MappingModel()
+    model.bindings = {"A": f"joy0:hat0:{direction}"}
+
+    assert model.build_state(joy_snap(hats=[hat]))[:2] == expected
+
+
+@pytest.mark.parametrize("axis_value,expected_x", [
+    (0.5, 0),
+    (0.500001, STICK_MAX),
+    (-0.5, 0),
+    (-0.500001, -STICK_MAX),
+])
+def test_digital_axis_threshold_boundaries(axis_value, expected_x):
+    target = "Stick X+" if axis_value > 0 else "Stick X-"
+    model = MappingModel()
+    model.bindings = {target: "joy0:axis0:+" if axis_value > 0 else "joy0:axis0:-"}
+
+    assert model.build_state(joy_snap(axes=[axis_value]))[2] == expected_x
+
+
+@pytest.mark.parametrize("axis_value,expected_x", [
+    (0.079, 0),
+    (0.08, round(0.08 * STICK_MAX)),
+])
+def test_analog_deadzone_boundary(axis_value, expected_x):
+    model = MappingModel()
+    model.bindings = {"Stick X axis": "joy0:axis0"}
+
+    assert model.build_state(joy_snap(axes=[axis_value]))[2] == expected_x
+
+
+def test_analog_x_positive_negative_and_twos_complement_byte():
+    model = MappingModel()
+    model.bindings = {"Stick X axis": "joy0:axis0"}
+
+    assert model.build_state(joy_snap(axes=[1.0]))[2] == STICK_MAX
+    x_left = model.build_state(joy_snap(axes=[-1.0]))[2]
+    assert x_left == -STICK_MAX
+    assert byte(x_left) == ((-STICK_MAX) & 0xFF)
+
+
+def test_analog_y_is_inverted_from_sdl_to_n64_direction():
+    model = MappingModel()
+    model.bindings = {"Stick Y axis": "joy0:axis1"}
+
+    assert model.build_state(joy_snap(axes=[0.0, -1.0]))[3] == STICK_MAX
+    assert model.build_state(joy_snap(axes=[0.0, 1.0]))[3] == -STICK_MAX
+
+
+def test_analog_stick_values_are_clamped_to_n64_range():
+    model = MappingModel()
+    model.bindings = {"Stick X axis": "joy0:axis0"}
+
+    assert model.build_state(joy_snap(axes=[2.0]))[2] == STICK_MAX
+    assert model.build_state(joy_snap(axes=[-2.0]))[2] == -STICK_MAX
+
+
+def test_opposite_digital_stick_directions_cancel_to_zero():
+    model = MappingModel()
+    model.bindings = {"Stick X+": "kb:68", "Stick X-": "kb:65"}
+
+    assert model.build_state(kb_snap(68, 65))[2] == 0
+
+
+def test_digital_stick_wins_when_larger_than_analog():
+    model = MappingModel()
+    model.bindings = {"Stick X axis": "joy0:axis0", "Stick X+": "kb:68"}
+    snap = joy_snap(axes=[0.25])
+    snap["keys"] = {68}
+
+    assert model.build_state(snap)[2] == STICK_MAX
+
+
+def test_analog_stick_wins_tie_against_digital_direction():
+    model = MappingModel()
+    model.bindings = {"Stick X axis": "joy0:axis0", "Stick X-": "kb:65"}
+    snap = joy_snap(axes=[1.0])
+    snap["keys"] = {65}
+
+    assert model.build_state(snap)[2] == STICK_MAX
+
+
+def test_profile_save_and_load_preserves_bindings(tmp_path):
+    profile_path = tmp_path / "profile.json"
+    saved = MappingModel()
+    saved.bindings = {"A": "kb:65", "Stick X axis": "joy0:axis0"}
+
+    saved.save(profile_path)
+    loaded = MappingModel()
+    loaded.load(profile_path)
+
+    assert loaded.bindings == saved.bindings
