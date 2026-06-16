@@ -1,3 +1,40 @@
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+
+# Python virtual environments and local tooling
+.venv/
+venv/
+env/
+ENV/
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Python packaging/build outputs
+dist/
+*.egg-info/
+
+# Pico SDK / CMake build outputs
 build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+*.uf2
+*.elf
+*.bin
+*.map
+
+# Local environment and logs
+.env
+.env.*
+!.env.example
+*.log
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.idea/
