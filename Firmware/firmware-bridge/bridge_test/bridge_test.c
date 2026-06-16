@@ -1,24 +1,36 @@
-// bridge_test.c - v4: STRICT spec-aligned INPUT_STATE bench parser.
+// bridge_test.c - v6: Task 2A shared meta_word / poll_word state model.
+// (v6 restores change-only bench TX that v5 dropped; comment now matches code.)
 //
-// Fixes over v3 (from review):
-//   - PIO burst now fires ONLY on a real INPUT_STATE change (state_updated
-//     flag), not on every valid frame. HELLO/HEARTBEAT no longer re-transmit
-//     a stale waveform.
-//   - Strict header validation: version, console_id, reserved flag bits.
-//   - INPUT_STATE payload fully validated: connected, accessory_mode range,
-//     reserved bytes must be 0.
-//   - 'connected == 0' is honored: the port is treated as empty (no waveform
-//     refresh, state zeroed) so it does not look like a stuck controller.
+// WHAT CHANGED vs v4:
+//   - Replaces port_state[4][4] with a per-port shared struct holding two
+//     pre-built 32-bit words, so the future console-reactive code can answer
+//     a poll with ZERO calculation in the timing-critical path.
+//   - poll_word  = the 4-byte controller poll reply (cmd 0x01), PIO-ready.
+//   - meta_word  = identity + connected, for the identify reply (cmd 0x00/0xFF).
 //
-// SCOPE (unchanged, stated honestly): this is the INBOUND bench parser only.
-// It still prints human-readable DEBUG lines (CHG / hb). It does NOT receive
-// console commands, does NOT answer 0x00/0x01 on demand, and does NOT emit
-// binary HELLO_RESP/HEARTBEAT_RESP/PAK frames. Those are Phase 3+ dual-core
-// firmware. Nothing here proves a real N64 detects the controller.
+// IDENTITY STATUS BYTE (verified against real-hardware references):
+//   05 00 02 = standard controller, NOTHING in the expansion slot  <-- this milestone
+//   05 00 01 = standard controller, a Pak is present
+//   05 00 04 = address-CRC error flag
+//   These match several controller emulators and RE notes (console-protocols
+//   Joybus doc, nicedude notes, brownan emulator). CONFIRM against the approved
+//   project spec before final use. We advertise NO PAK (0x02) until pak
+//   emulation exists, so the console will not send 0x02/0x03 commands we cannot
+//   answer yet.
+//
+//   accessory_mode from the desktop is stored RAW for later use. It is NOT the
+//   same namespace as the Joybus status byte and is deliberately NOT mapped to
+//   identity status in this milestone (that conversion is Task 2B, pending the
+//   spec owner's confirmation).
+//
+// SCOPE UNCHANGED: still inbound bench scaffolding. No RX, no on-demand reply.
+// The state-change bench TX is KEPT here ONLY so the six-capture regression
+// still works to prove this refactor changed nothing observable. Task 3 removes it.
 
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include "pico/stdlib.h"
 #include "pico/stdio_usb.h"
 #include "hardware/pio.h"
@@ -27,7 +39,6 @@
 
 #define DATA_PIN 15
 
-// Spec constants (must match n64_link.py)
 #define MAGIC0 'U'
 #define MAGIC1 'P'
 #define PROTO_VERSION 0x01
@@ -36,14 +47,25 @@
 #define MSG_INPUT_STATE 0x10
 #define ACC_MAX 2
 
-static uint8_t  port_state[4][4];          // [port][buttons1, buttons2, x, y]
-static bool     port_connected[4];
+// N64 identify constants (cross-checked vs emulators/RE; confirm vs spec)
+#define N64_ID0 0x05
+#define N64_ID1 0x00
+#define N64_STATUS_NO_PAK   0x02   // nothing in expansion slot (this milestone)
+#define N64_STATUS_PAK      0x01   // a pak is present (future)
+
+typedef struct {
+    volatile uint32_t meta_word;   // [0-7]=id0 [8-15]=id1 [16-23]=status [24]=connected
+    volatile uint32_t poll_word;   // [31-24]=buttons0 [23-16]=buttons1 [15-8]=stickX [7-0]=stickY
+    uint8_t  accessory_mode;       // raw desktop value, stored for Task 2B
+} shared_port_state_t;
+
+static shared_port_state_t shared_state[4];
+
 static uint8_t  rx_buf[300];
 static int      rx_len = 0;
 static uint32_t pkt_ok = 0, pkt_bad = 0;
-static bool     state_updated = false;     // set ONLY on a real port-0 change
+static bool     state_updated = false;     // bench-TX trigger only (Task 3 removes)
 
-// CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, xorout 0 (matches n64_link.py)
 static uint16_t crc16_ccitt(const uint8_t *d, int len) {
     uint16_t crc = 0xFFFF;
     for (int i = 0; i < len; i++) {
@@ -65,67 +87,102 @@ static int cobs_decode(const uint8_t *in, int len, uint8_t *out) {
     return oi;
 }
 
+// Build the identity status byte from the desktop accessory_mode.
+// THIS MILESTONE: always "no pak" (0x02). The commented branches are the
+// Task 2B shape, intentionally not enabled until the spec owner confirms the
+// mapping AND pak command handling exists.
+static uint8_t identity_status_for(uint8_t accessory_mode) {
+    (void)accessory_mode;
+    return N64_STATUS_NO_PAK;
+    // Task 2B (pending confirmation + 0x02/0x03 support):
+    //   if (accessory_mode == 1 || accessory_mode == 2) return N64_STATUS_PAK;
+    //   return N64_STATUS_NO_PAK;
+}
+
 static void handle_frame(const uint8_t *f, int len) {
     if (len < MIN_HEADER_LEN + 2)          { pkt_bad++; return; }
     if (f[0] != MAGIC0 || f[1] != MAGIC1)  { pkt_bad++; return; }
-    if (f[2] != PROTO_VERSION)             { pkt_bad++; return; }   // version
-    if (f[5] & 0xFE)                       { pkt_bad++; return; }   // reserved flag bits
-    if (f[6] != CONSOLE_N64)               { pkt_bad++; return; }   // console_id
+    if (f[2] != PROTO_VERSION)             { pkt_bad++; return; }
+    if (f[5] & 0xFE)                       { pkt_bad++; return; }
+    if (f[6] != CONSOLE_N64)               { pkt_bad++; return; }
 
     uint8_t  header_len  = f[3];
     uint8_t  msg_type    = f[4];
     uint8_t  port        = f[7];
     uint16_t payload_len = (uint16_t)f[10] | ((uint16_t)f[11] << 8);
 
-    if (header_len < MIN_HEADER_LEN)             { pkt_bad++; return; }
-    if (len != header_len + payload_len + 2)     { pkt_bad++; return; }
+    if (header_len < MIN_HEADER_LEN)          { pkt_bad++; return; }
+    if (len != header_len + payload_len + 2)  { pkt_bad++; return; }
 
-    uint16_t rx_crc = (uint16_t)f[len - 2] | ((uint16_t)f[len - 1] << 8); // LE
-    if (crc16_ccitt(f, len - 2) != rx_crc)       { pkt_bad++; return; }
+    uint16_t rx_crc = (uint16_t)f[len - 2] | ((uint16_t)f[len - 1] << 8);
+    if (crc16_ccitt(f, len - 2) != rx_crc)    { pkt_bad++; return; }
 
     if (msg_type == MSG_INPUT_STATE) {
-        if (payload_len != 8 || port >= 4)       { pkt_bad++; return; }
+        if (payload_len != 8 || port >= 4)    { pkt_bad++; return; }
         const uint8_t *p = f + header_len;
         uint8_t connected = p[0];
         uint8_t accessory = p[5];
         if (connected > 1 || accessory > ACC_MAX) { pkt_bad++; return; }
-        if (p[6] != 0 || p[7] != 0)               { pkt_bad++; return; }  // reserved
+        if (p[6] != 0 || p[7] != 0)               { pkt_bad++; return; }
 
-        pkt_ok++;   // count only valid INPUT_STATE here
+        pkt_ok++;
 
         // buttons: 16-bit LE, byte0 (A/B/Z/Start/D-pad) is the HIGH byte
         uint16_t buttons16 = (uint16_t)p[1] | ((uint16_t)p[2] << 8);
-        uint8_t  buttons1  = (uint8_t)(buttons16 >> 8);
-        uint8_t  buttons2  = (uint8_t)(buttons16 & 0xFF);
+        uint8_t  buttons0  = (uint8_t)(buttons16 >> 8);
+        uint8_t  buttons1  = (uint8_t)(buttons16 & 0xFF);
+        uint8_t  stick_x   = p[3];   // raw two's-complement byte (wire-ready)
+        uint8_t  stick_y   = p[4];
 
-        if (port == 0) {
-            uint8_t ns[4];
+        // --- build the two ready words (the heart of Task 2) ---
+        // Cast each stick BYTE (already uint8_t) before shifting; no sign extension.
+        uint32_t pw = ((uint32_t)buttons0 << 24) |
+                      ((uint32_t)buttons1 << 16) |
+                      ((uint32_t)stick_x  << 8)  |
+                      ((uint32_t)stick_y);
+
+        uint8_t status = identity_status_for(accessory);
+        uint32_t mw = ((uint32_t)N64_ID0)        |
+                      ((uint32_t)N64_ID1  << 8)  |
+                      ((uint32_t)status   << 16) |
+                      ((uint32_t)(connected ? 1u : 0u) << 24);
+
+        bool changed = shared_state[port].poll_word      != pw       ||
+                       shared_state[port].meta_word      != mw       ||
+                       shared_state[port].accessory_mode != accessory;
+
+        shared_state[port].poll_word      = pw;
+        shared_state[port].meta_word      = mw;
+        shared_state[port].accessory_mode = accessory;
+
+        // bench-TX trigger + debug, ONLY on an actual change (Task 3 deletes this).
+        if (port == 0 && changed) {
             if (connected) {
-                ns[0] = buttons1; ns[1] = buttons2; ns[2] = p[3]; ns[3] = p[4];
+                state_updated = true;
+                printf("CHG p0=%02X %02X %02X %02X conn=1 meta=%08lX t=%lu\n",
+                       buttons0, buttons1, stick_x, stick_y,
+                       (unsigned long)mw, (unsigned long)time_us_32());
             } else {
-                ns[0] = ns[1] = ns[2] = ns[3] = 0;   // empty port
-            }
-            if (port_connected[0] != (bool)connected ||
-                memcmp(port_state[0], ns, 4) != 0) {
-                port_connected[0] = connected;
-                memcpy(port_state[0], ns, 4);
-                state_updated = connected;           // only refresh wire if active
-                printf("CHG p0=%02X %02X %02X %02X conn=%u t=%lu\n",
-                       ns[0], ns[1], ns[2], ns[3], connected,
-                       (unsigned long)time_us_32());
+                printf("CHG p0 disconnected meta=%08lX\n", (unsigned long)mw);
             }
         }
         return;
     }
 
-    // Valid frame, but a type this bench parser does not service (HELLO,
-    // HEARTBEAT, PAK_*). Accept it, do NOT touch the waveform.
-    pkt_ok++;
+    pkt_ok++;   // valid non-INPUT_STATE frame, not serviced here
 }
 
 int main() {
     stdio_init_all();
     stdio_set_translate_crlf(&stdio_usb, false);
+
+    // Pre-init all ports to a sane "no pak" identity so meta_word is never garbage.
+    for (int i = 0; i < 4; i++) {
+        shared_state[i].poll_word = 0;
+        shared_state[i].meta_word = ((uint32_t)N64_ID0) | ((uint32_t)N64_ID1 << 8) |
+                                    ((uint32_t)N64_STATUS_NO_PAK << 16);
+        shared_state[i].accessory_mode = 0;
+    }
 
     PIO pio = pio0;
     uint sm = 0;
@@ -159,19 +216,15 @@ int main() {
             ch = getchar_timeout_us(0);
         }
 
-        // Fire the waveform ONLY on a real INPUT_STATE change of an active port 0.
+        // Bench TX: push the SAME poll_word the console-reactive path will use.
         if (state_updated && !pio_sm_is_tx_fifo_full(pio, sm)) {
             state_updated = false;
-            uint32_t w = ((uint32_t)port_state[0][0] << 24) |
-                         ((uint32_t)port_state[0][1] << 16) |
-                         ((uint32_t)port_state[0][2] << 8)  |
-                          (uint32_t)port_state[0][3];
-            pio_sm_put(pio, sm, w);
+            pio_sm_put(pio, sm, shared_state[0].poll_word);   // no byte swap, no rebuild
         }
 
         if (absolute_time_diff_us(get_absolute_time(), next_status) < 0) {
             next_status = make_timeout_time_ms(1000);
-            printf("hb ok=%lu bad=%lu\n", pkt_ok, pkt_bad);   // DEBUG only
+            printf("hb ok=%lu bad=%lu\n", pkt_ok, pkt_bad);
         }
     }
 }
