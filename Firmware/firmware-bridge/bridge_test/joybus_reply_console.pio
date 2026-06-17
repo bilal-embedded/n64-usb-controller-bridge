@@ -41,5 +41,8 @@ bit_done:
     nop [1]
 
     set pindirs, 1 [15]     ; controller stop LOW = 2 us
-    set pindirs, 0          ; release line HIGH
+    set pindirs, 0          ; release bus HIGH
+
+    ; Signal CPU that the complete reply has finished.
+    irq 0
 .wrap

@@ -172,6 +172,62 @@ static void handle_frame(const uint8_t *f, int len) {
     pkt_ok++;   // valid non-INPUT_STATE frame, not serviced here
 }
 
+static uint32_t build_identity_reply_word(uint32_t meta_word) {
+    uint8_t id0    = (uint8_t)(meta_word & 0xFF);
+    uint8_t id1    = (uint8_t)((meta_word >> 8) & 0xFF);
+    uint8_t status = (uint8_t)((meta_word >> 16) & 0xFF);
+
+    // Left-justified 24-bit wire order: 05 00 02
+    return ((uint32_t)id0 << 24) |
+           ((uint32_t)id1 << 16) |
+           ((uint32_t)status << 8);
+}
+
+static bool send_joybus_reply(
+    PIO tx_pio,
+    uint tx_sm,
+    PIO rx_pio,
+    uint rx_sm,
+    uint rx_offset,
+    const pio_sm_config *rx_config,
+    uint bit_count,
+    uint32_t reply_word
+) {
+    // Prevent RX from decoding our own transmitted response.
+    pio_sm_set_enabled(rx_pio, rx_sm, false);
+    pio_sm_clear_fifos(rx_pio, rx_sm);
+
+    // Remove any completion flag left from an earlier response.
+    pio_interrupt_clear(tx_pio, 0);
+
+    // PIO expects count-1 in bits 31..27.
+    uint32_t count_word = (uint32_t)(bit_count - 1u) << 27;
+
+    pio_sm_put_blocking(tx_pio, tx_sm, count_word);
+    pio_sm_put_blocking(tx_pio, tx_sm, reply_word);
+
+    // A 24-bit reply is about 98 us, so 500 us is a safe test timeout.
+    absolute_time_t deadline = make_timeout_time_us(500);
+
+    while (!pio_interrupt_get(tx_pio, 0)) {
+        if (time_reached(deadline)) {
+            // Restore RX even if TX completion was not observed.
+            pio_sm_init(rx_pio, rx_sm, rx_offset, rx_config);
+            pio_sm_set_enabled(rx_pio, rx_sm, true);
+            return false;
+        }
+        tight_loop_contents();
+    }
+
+    pio_interrupt_clear(tx_pio, 0);
+
+    // Reinitialize RX at the first instruction with clean ISR/FIFOs.
+    pio_sm_init(rx_pio, rx_sm, rx_offset, rx_config);
+    pio_sm_set_enabled(rx_pio, rx_sm, true);
+
+    return true;
+}
+
 int main() {
     stdio_init_all();
     stdio_set_translate_crlf(&stdio_usb, false);
@@ -226,7 +282,7 @@ int main() {
     pio_sm_clear_fifos(pio, sm);
     pio_sm_set_enabled(pio, sm, true);
 
-    
+
 
     // Stage C: receive console commands on GPIO15.
     // Use PIO0 state machine 1; TX already uses PIO0 state machine 0.
@@ -240,9 +296,9 @@ int main() {
 
     sm_config_set_in_pins(&rx_c, DATA_PIN);
 
-    // Shift left, automatically push after exactly 8 received bits.
-    // With MSB-first input, the command appears in the lowest byte.
-    sm_config_set_in_shift(&rx_c, false, true, 8);
+    // Shift LEFT, MSB first.
+    // The PIO program explicitly pushes after consuming the console stop bit.
+    sm_config_set_in_shift(&rx_c, false, false, 32);
 
     sm_config_set_clkdiv(
         &rx_c,
@@ -287,7 +343,40 @@ int main() {
             uint32_t raw = pio_sm_get(rx_pio, rx_sm);
             uint8_t cmd = (uint8_t)(raw & 0xFF);
 
-            printf("JOYBUS RX cmd=0x%02X\n", cmd);
+            if (cmd == 0x00 || cmd == 0xFF) {
+                uint32_t meta = shared_state[0].meta_word;
+                bool connected = ((meta >> 24) & 0x01u) != 0;
+
+                if (connected) {
+                    uint32_t identity_word =
+                        build_identity_reply_word(meta);
+
+                    bool sent = send_joybus_reply(
+                        pio,
+                        sm,
+                        rx_pio,
+                        rx_sm,
+                        rx_offset,
+                        &rx_c,
+                        24,
+                        identity_word
+                    );
+
+                    printf(
+                        "JOYBUS RX cmd=0x%02X identity=%s\n",
+                        cmd,
+                        sent ? "05 00 02" : "TX_TIMEOUT"
+                    );
+                } else {
+                    printf(
+                        "JOYBUS RX cmd=0x%02X disconnected-no-reply\n",
+                        cmd
+                    );
+                }
+            } else {
+                // Stage D: 0x01 poll is received but not answered yet.
+                printf("JOYBUS RX cmd=0x%02X no-reply-yet\n", cmd);
+            }
         }
 
         // // Bench TX: push the SAME poll_word the console-reactive path will use.

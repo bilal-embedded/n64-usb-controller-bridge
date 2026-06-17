@@ -29,8 +29,10 @@ bitloop:
     wait 1 pin 0           ; wait until current bit releases HIGH
     jmp x-- bitloop
 
-    ; Consume the console stop pulse so it is not decoded
-    ; as the first bit of the next command.
+    ; Consume the complete console stop pulse first.
     wait 0 pin 0
     wait 1 pin 0
+
+    ; Make the decoded command available only after the stop bit ends.
+    push block
 .wrap
