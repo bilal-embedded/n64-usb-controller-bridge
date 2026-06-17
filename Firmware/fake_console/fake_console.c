@@ -52,10 +52,30 @@ int main() {
     pio_sm_init(pio, sm, offset, &c);
     pio_sm_set_enabled(pio, sm, true);
 
+    // Stage A -  send 0x00 every 500ms
+    // uint32_t n = 0;
+    // while (true) {
+    //     send_command(CMD_IDENTIFY);               // 0x00 every 500 ms
+    //     printf("TX cmd=0x%02X  (#%lu)\n", CMD_IDENTIFY, (unsigned long)n++);
+    //     sleep_ms(500);
+    // }
+
     uint32_t n = 0;
+
     while (true) {
-        send_command(CMD_IDENTIFY);               // 0x00 every 500 ms
-        printf("TX cmd=0x%02X  (#%lu)\n", CMD_IDENTIFY, (unsigned long)n++);
+        send_command(CMD_IDENTIFY);
+        printf("TX cmd=0x%02X  (#%lu)\n",
+            CMD_IDENTIFY, (unsigned long)n++);
+        sleep_ms(500);
+
+        send_command(CMD_RESET);
+        printf("TX cmd=0x%02X  (#%lu)\n",
+            CMD_RESET, (unsigned long)n++);
+        sleep_ms(500);
+
+        send_command(CMD_POLL);
+        printf("TX cmd=0x%02X  (#%lu)\n",
+            CMD_POLL, (unsigned long)n++);
         sleep_ms(500);
     }
 }
