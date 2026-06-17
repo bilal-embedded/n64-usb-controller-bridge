@@ -1,8 +1,10 @@
-// bridge_test.c - Stage C: shared controller state plus Joybus command RX.
+// bridge_test.c - Stage F+ : counter-only Joybus service (no per-poll printf).
 //
-// Unsolicited bench transmission is disabled.
-// The bridge receives and decodes console commands 0x00, 0xFF, and 0x01,
-// but does not transmit any Joybus response yet.
+// Reactive replies unchanged: 0x00/0xFF -> 05 00 02, 0x01 -> latest poll_word.
+// The per-command printf() calls were REMOVED from the timing-critical RX->TX
+// path and replaced with lightweight counters, printed once per second from
+// outside the timing path. This removes the largest source of turnaround
+// jitter before we re-measure. PIO programs and the nop[5] guard are UNCHANGED.
 
 // IDENTITY STATUS BYTE (verified against real-hardware references):
 //   05 00 02 = standard controller, NOTHING in the expansion slot  <-- this milestone
@@ -64,6 +66,20 @@ static shared_port_state_t shared_state[4];
 static uint8_t  rx_buf[300];
 static int      rx_len = 0;
 static uint32_t pkt_ok = 0, pkt_bad = 0;
+
+// Joybus service counters (incremented in the timing path; printed 1/sec).
+// Watch for divergence: cmd_01 should track reply_poll, and (cmd_00+cmd_ff)
+// should track reply_identity. A gap means a missed/dropped reply (the RX
+// re-arm window bug we want to detect). tx_timeout counts send failures.
+static volatile uint32_t jb_cmd_total      = 0;
+static volatile uint32_t jb_cmd_00         = 0;
+static volatile uint32_t jb_cmd_ff         = 0;
+static volatile uint32_t jb_cmd_01         = 0;
+static volatile uint32_t jb_reply_identity = 0;
+static volatile uint32_t jb_reply_poll     = 0;
+static volatile uint32_t jb_tx_timeout     = 0;
+static volatile uint32_t jb_unsupported    = 0;
+static volatile uint32_t jb_disconnected   = 0;
 // static bool     state_updated = false;     // bench-TX trigger only (Task 3 removes)
 
 static uint16_t crc16_ccitt(const uint8_t *d, int len) {
@@ -337,43 +353,35 @@ int main() {
             ch = getchar_timeout_us(0);
         }
 
-        // Stage C: read and print every received 8-bit console command.
-        // No Joybus reply is transmitted in this stage.
+        // Timing-critical Joybus service: reply, then count. NO printf here.
+        // Wire behavior is identical to Stage E/F; only the per-command prints
+        // were replaced with counter increments to remove turnaround jitter.
         while (!pio_sm_is_rx_fifo_empty(rx_pio, rx_sm)) {
             uint32_t raw = pio_sm_get(rx_pio, rx_sm);
             uint8_t cmd = (uint8_t)(raw & 0xFF);
 
+            jb_cmd_total++;
+
             if (cmd == 0x00 || cmd == 0xFF) {
+                if (cmd == 0x00) jb_cmd_00++; else jb_cmd_ff++;
+
                 uint32_t meta = shared_state[0].meta_word;
                 bool connected = ((meta >> 24) & 0x01u) != 0;
 
                 if (connected) {
-                    uint32_t identity_word =
-                        build_identity_reply_word(meta);
+                    uint32_t identity_word = build_identity_reply_word(meta);
 
                     bool sent = send_joybus_reply(
-                        pio,
-                        sm,
-                        rx_pio,
-                        rx_sm,
-                        rx_offset,
-                        &rx_c,
-                        24,
-                        identity_word
-                    );
+                        pio, sm, rx_pio, rx_sm, rx_offset, &rx_c,
+                        24, identity_word);
 
-                    printf(
-                        "JOYBUS RX cmd=0x%02X identity=%s\n",
-                        cmd,
-                        sent ? "05 00 02" : "TX_TIMEOUT"
-                    );
+                    if (sent) jb_reply_identity++; else jb_tx_timeout++;
                 } else {
-                    printf(
-                        "JOYBUS RX cmd=0x%02X disconnected-no-reply\n",
-                        cmd
-                    );
+                    jb_disconnected++;
                 }
             } else if (cmd == 0x01) {
+                jb_cmd_01++;
+
                 uint32_t meta = shared_state[0].meta_word;
                 bool connected = ((meta >> 24) & 0x01u) != 0;
 
@@ -381,29 +389,15 @@ int main() {
                     uint32_t poll_word = shared_state[0].poll_word;
 
                     bool sent = send_joybus_reply(
-                        pio,
-                        sm,
-                        rx_pio,
-                        rx_sm,
-                        rx_offset,
-                        &rx_c,
-                        32,
-                        poll_word
-                    );
+                        pio, sm, rx_pio, rx_sm, rx_offset, &rx_c,
+                        32, poll_word);
 
-                    printf(
-                        "JOYBUS RX cmd=0x01 poll=%02lX %02lX %02lX %02lX %s\n",
-                        (unsigned long)((poll_word >> 24) & 0xFF),
-                        (unsigned long)((poll_word >> 16) & 0xFF),
-                        (unsigned long)((poll_word >> 8) & 0xFF),
-                        (unsigned long)(poll_word & 0xFF),
-                        sent ? "sent" : "TX_TIMEOUT"
-                    );
+                    if (sent) jb_reply_poll++; else jb_tx_timeout++;
                 } else {
-                    printf("JOYBUS RX cmd=0x01 disconnected-no-reply\n");
+                    jb_disconnected++;
                 }
             } else {
-                printf("JOYBUS RX unsupported cmd=0x%02X\n", cmd);
+                jb_unsupported++;
             }
         }
 
@@ -416,6 +410,17 @@ int main() {
         if (absolute_time_diff_us(get_absolute_time(), next_status) < 0) {
             next_status = make_timeout_time_ms(1000);
             printf("hb ok=%lu bad=%lu\n", pkt_ok, pkt_bad);
+            printf("jb total=%lu  00=%lu ff=%lu 01=%lu  id_reply=%lu poll_reply=%lu  "
+                   "timeout=%lu unsup=%lu disc=%lu\n",
+                   (unsigned long)jb_cmd_total,
+                   (unsigned long)jb_cmd_00,
+                   (unsigned long)jb_cmd_ff,
+                   (unsigned long)jb_cmd_01,
+                   (unsigned long)jb_reply_identity,
+                   (unsigned long)jb_reply_poll,
+                   (unsigned long)jb_tx_timeout,
+                   (unsigned long)jb_unsupported,
+                   (unsigned long)jb_disconnected);
         }
     }
 }
