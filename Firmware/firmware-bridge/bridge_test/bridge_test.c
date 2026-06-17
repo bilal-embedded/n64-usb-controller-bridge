@@ -373,9 +373,37 @@ int main() {
                         cmd
                     );
                 }
+            } else if (cmd == 0x01) {
+                uint32_t meta = shared_state[0].meta_word;
+                bool connected = ((meta >> 24) & 0x01u) != 0;
+
+                if (connected) {
+                    uint32_t poll_word = shared_state[0].poll_word;
+
+                    bool sent = send_joybus_reply(
+                        pio,
+                        sm,
+                        rx_pio,
+                        rx_sm,
+                        rx_offset,
+                        &rx_c,
+                        32,
+                        poll_word
+                    );
+
+                    printf(
+                        "JOYBUS RX cmd=0x01 poll=%02lX %02lX %02lX %02lX %s\n",
+                        (unsigned long)((poll_word >> 24) & 0xFF),
+                        (unsigned long)((poll_word >> 16) & 0xFF),
+                        (unsigned long)((poll_word >> 8) & 0xFF),
+                        (unsigned long)(poll_word & 0xFF),
+                        sent ? "sent" : "TX_TIMEOUT"
+                    );
+                } else {
+                    printf("JOYBUS RX cmd=0x01 disconnected-no-reply\n");
+                }
             } else {
-                // Stage D: 0x01 poll is received but not answered yet.
-                printf("JOYBUS RX cmd=0x%02X no-reply-yet\n", cmd);
+                printf("JOYBUS RX unsupported cmd=0x%02X\n", cmd);
             }
         }
 
