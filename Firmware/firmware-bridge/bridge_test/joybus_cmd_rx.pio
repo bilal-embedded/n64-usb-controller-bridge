@@ -1,0 +1,36 @@
+.program joybus_cmd_rx
+
+; Receive one 8-bit Joybus console command, MSB first.
+; SM clock = 8 MHz, so 1 cycle = 0.125 us.
+;
+; Joybus bit:
+;   1 = LOW 1 us, HIGH 3 us
+;   0 = LOW 3 us, HIGH 1 us
+;
+; Sampling 2 us after the falling edge:
+;   line HIGH -> bit 1
+;   line LOW  -> bit 0
+
+.wrap_target
+    ; Make sure the bus is idle HIGH before starting a command.
+    wait 1 pin 0
+
+    set x, 7               ; receive 8 bits
+
+bitloop:
+    wait 0 pin 0           ; wait for falling edge / bit start
+
+    ; 15 cycles here plus the IN instruction gives approximately
+    ; 16 cycles = 2 us from the detected falling edge.
+    nop [14]
+
+    in pins, 1             ; sample one data bit
+
+    wait 1 pin 0           ; wait until current bit releases HIGH
+    jmp x-- bitloop
+
+    ; Consume the console stop pulse so it is not decoded
+    ; as the first bit of the next command.
+    wait 0 pin 0
+    wait 1 pin 0
+.wrap

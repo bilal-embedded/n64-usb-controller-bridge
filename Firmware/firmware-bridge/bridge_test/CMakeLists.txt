@@ -40,6 +40,7 @@ add_executable(bridge_test
 )
 
 pico_generate_pio_header(bridge_test ${CMAKE_CURRENT_LIST_DIR}/joybus_tx32.pio)
+pico_generate_pio_header(bridge_test ${CMAKE_CURRENT_LIST_DIR}/joybus_cmd_rx.pio)
 
 pico_set_program_name(bridge_test "bridge_test")
 pico_set_program_version(bridge_test "0.1")

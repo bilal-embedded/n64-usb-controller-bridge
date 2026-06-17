@@ -1,13 +1,9 @@
-// bridge_test.c - v6: Task 2A shared meta_word / poll_word state model.
-// (v6 restores change-only bench TX that v5 dropped; comment now matches code.)
+// bridge_test.c - Stage C: shared controller state plus Joybus command RX.
 //
-// WHAT CHANGED vs v4:
-//   - Replaces port_state[4][4] with a per-port shared struct holding two
-//     pre-built 32-bit words, so the future console-reactive code can answer
-//     a poll with ZERO calculation in the timing-critical path.
-//   - poll_word  = the 4-byte controller poll reply (cmd 0x01), PIO-ready.
-//   - meta_word  = identity + connected, for the identify reply (cmd 0x00/0xFF).
-//
+// Unsolicited bench transmission is disabled.
+// The bridge receives and decodes console commands 0x00, 0xFF, and 0x01,
+// but does not transmit any Joybus response yet.
+
 // IDENTITY STATUS BYTE (verified against real-hardware references):
 //   05 00 02 = standard controller, NOTHING in the expansion slot  <-- this milestone
 //   05 00 01 = standard controller, a Pak is present
@@ -23,9 +19,11 @@
 //   identity status in this milestone (that conversion is Task 2B, pending the
 //   spec owner's confirmation).
 //
-// SCOPE UNCHANGED: still inbound bench scaffolding. No RX, no on-demand reply.
-// The state-change bench TX is KEPT here ONLY so the six-capture regression
-// still works to prove this refactor changed nothing observable. Task 3 removes it.
+// STAGE C SCOPE:
+//   - PC INPUT_STATE packets update meta_word and poll_word.
+//   - Joybus console commands are received and printed.
+//   - No identity or poll response is transmitted yet.
+
 
 #include <stdio.h>
 #include <string.h>
@@ -36,6 +34,7 @@
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
 #include "joybus_tx32.pio.h"
+#include "joybus_cmd_rx.pio.h"
 
 #define DATA_PIN 15
 
@@ -198,6 +197,41 @@ int main() {
     pio_sm_init(pio, sm, offset, &c);
     pio_sm_set_enabled(pio, sm, true);
 
+    // Stage C: receive console commands on GPIO15.
+    // Use PIO0 state machine 1; TX already uses PIO0 state machine 0.
+    PIO rx_pio = pio0;
+    uint rx_sm = 1;
+
+    uint rx_offset = pio_add_program(rx_pio, &joybus_cmd_rx_program);
+
+    pio_sm_config rx_c =
+        joybus_cmd_rx_program_get_default_config(rx_offset);
+
+    sm_config_set_in_pins(&rx_c, DATA_PIN);
+
+    // Shift left, automatically push after exactly 8 received bits.
+    // With MSB-first input, the command appears in the lowest byte.
+    sm_config_set_in_shift(&rx_c, false, true, 8);
+
+    sm_config_set_clkdiv(
+        &rx_c,
+        (float)clock_get_hz(clk_sys) / 8000000.0f
+    );
+
+    pio_sm_set_consecutive_pindirs(
+        rx_pio,
+        rx_sm,
+        DATA_PIN,
+        1,
+        false
+    );
+
+    pio_sm_init(rx_pio, rx_sm, rx_offset, &rx_c);
+    pio_sm_clear_fifos(rx_pio, rx_sm);
+    pio_sm_set_enabled(rx_pio, rx_sm, true);
+
+    printf("Joybus RX ready on GPIO%d\n", DATA_PIN);
+
     absolute_time_t next_status = make_timeout_time_ms(1000);
 
     while (true) {
@@ -214,6 +248,15 @@ int main() {
                 rx_len = 0; pkt_bad++;
             }
             ch = getchar_timeout_us(0);
+        }
+
+        // Stage C: read and print every received 8-bit console command.
+        // No Joybus reply is transmitted in this stage.
+        while (!pio_sm_is_rx_fifo_empty(rx_pio, rx_sm)) {
+            uint32_t raw = pio_sm_get(rx_pio, rx_sm);
+            uint8_t cmd = (uint8_t)(raw & 0xFF);
+
+            printf("JOYBUS RX cmd=0x%02X\n", cmd);
         }
 
         // // Bench TX: push the SAME poll_word the console-reactive path will use.
