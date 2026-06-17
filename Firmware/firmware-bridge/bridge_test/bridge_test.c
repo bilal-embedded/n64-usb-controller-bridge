@@ -33,8 +33,9 @@
 #include "pico/stdio_usb.h"
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
-#include "joybus_tx32.pio.h"
+// #include "joybus_tx32.pio.h"
 #include "joybus_cmd_rx.pio.h"
+#include "joybus_reply_console.pio.h"
 
 #define DATA_PIN 15
 
@@ -183,19 +184,49 @@ int main() {
         shared_state[i].accessory_mode = 0;
     }
 
+    // PIO pio = pio0;
+    // uint sm = 0;
+    // uint offset = pio_add_program(pio, &joybus_tx32_program);
+    // pio_gpio_init(pio, DATA_PIN);
+    // gpio_pull_up(DATA_PIN);
+    // pio_sm_set_pins_with_mask(pio, sm, 0, 1u << DATA_PIN);
+    // pio_sm_set_pindirs_with_mask(pio, sm, 0, 1u << DATA_PIN);
+    // pio_sm_config c = joybus_tx32_program_get_default_config(offset);
+    // sm_config_set_set_pins(&c, DATA_PIN, 1);
+    // sm_config_set_out_shift(&c, false, false, 32);
+    // sm_config_set_clkdiv(&c, (float)clock_get_hz(clk_sys) / 8000000.0f);
+    // pio_sm_init(pio, sm, offset, &c);
+    // pio_sm_set_enabled(pio, sm, true);
+
+    // Stage D reply transmitter.
+    // PIO0 SM0 will send either 24-bit identity or 32-bit poll replies.
     PIO pio = pio0;
     uint sm = 0;
-    uint offset = pio_add_program(pio, &joybus_tx32_program);
+    uint offset = pio_add_program(pio, &joybus_reply_console_program);
     pio_gpio_init(pio, DATA_PIN);
     gpio_pull_up(DATA_PIN);
-    pio_sm_set_pins_with_mask(pio, sm, 0, 1u << DATA_PIN);
-    pio_sm_set_pindirs_with_mask(pio, sm, 0, 1u << DATA_PIN);
-    pio_sm_config c = joybus_tx32_program_get_default_config(offset);
+    pio_sm_set_pins_with_mask( pio, sm, 0, 1u << DATA_PIN);
+    pio_sm_set_pindirs_with_mask(  pio, sm,  0, 1u << DATA_PIN);
+
+    pio_sm_config c =
+        joybus_reply_console_program_get_default_config(offset);
+
     sm_config_set_set_pins(&c, DATA_PIN, 1);
+
+    // Shift LEFT, MSB first. Two FIFO words will later be supplied:
+    // count word, followed by left-justified reply data.
     sm_config_set_out_shift(&c, false, false, 32);
-    sm_config_set_clkdiv(&c, (float)clock_get_hz(clk_sys) / 8000000.0f);
+
+    sm_config_set_clkdiv(
+        &c,
+        (float)clock_get_hz(clk_sys) / 8000000.0f
+    );
+
     pio_sm_init(pio, sm, offset, &c);
+    pio_sm_clear_fifos(pio, sm);
     pio_sm_set_enabled(pio, sm, true);
+
+    
 
     // Stage C: receive console commands on GPIO15.
     // Use PIO0 state machine 1; TX already uses PIO0 state machine 0.

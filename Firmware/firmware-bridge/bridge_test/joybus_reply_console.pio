@@ -1,0 +1,45 @@
+.program joybus_reply_console
+
+; Variable-length Joybus controller reply transmitter.
+;
+; TX FIFO receives TWO words:
+;   word 1: (number_of_bits - 1) stored in bits 31..27
+;   word 2: reply data, left-justified and sent MSB-first
+;
+; Examples:
+;   identity 24 bits: count=23, data=0x05000200
+;   poll     32 bits: count=31, data=0x80000000
+;
+; SM clock = 8 MHz:
+;   1-bit: LOW 1 us, HIGH 3 us
+;   0-bit: LOW 3 us, HIGH 1 us
+;   controller stop: LOW 2 us, then release HIGH
+
+.wrap_target
+    pull block              ; get bit-count word
+    out x, 5                ; X = number_of_bits - 1
+
+    pull block              ; get left-justified reply data
+
+bitloop:
+    out y, 1                ; next bit, MSB first
+    jmp !y zero_bit
+
+one_bit:
+    set pindirs, 1 [7]      ; drive LOW: 8 cycles = 1 us
+    set pindirs, 0 [19]     ; release HIGH; loop overhead completes 3 us
+    jmp bit_done
+
+zero_bit:
+    set pindirs, 1 [23]     ; drive LOW: 24 cycles = 3 us
+    set pindirs, 0 [4]      ; release HIGH; loop overhead completes 1 us
+
+bit_done:
+    jmp x-- bitloop
+
+    ; Restore the loop-overhead cycles missing after the final data bit.
+    nop [1]
+
+    set pindirs, 1 [15]     ; controller stop LOW = 2 us
+    set pindirs, 0          ; release line HIGH
+.wrap
