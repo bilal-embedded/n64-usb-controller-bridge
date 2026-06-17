@@ -60,22 +60,46 @@ int main() {
     //     sleep_ms(500);
     // }
 
-    uint32_t n = 0;
+    // uint32_t n = 0;
 
+    // while (true) {
+    //     send_command(CMD_IDENTIFY);
+    //     printf("TX cmd=0x%02X  (#%lu)\n",
+    //         CMD_IDENTIFY, (unsigned long)n++);
+    //     sleep_ms(500);
+
+    //     send_command(CMD_RESET);
+    //     printf("TX cmd=0x%02X  (#%lu)\n",
+    //         CMD_RESET, (unsigned long)n++);
+    //     sleep_ms(500);
+
+    //     send_command(CMD_POLL);
+    //     printf("TX cmd=0x%02X  (#%lu)\n",
+    //         CMD_POLL, (unsigned long)n++);
+    //     sleep_ms(500);
+    // }
+
+    uint32_t poll_count = 0;
+
+    // Bridge and USB devices ko startup ka time do.
+    sleep_ms(1000);
+
+    // Real console ki tarah pehle controller identify karo.
+    send_command(CMD_IDENTIFY);
+    printf("TX initial identify cmd=0x00\n");
+
+    sleep_ms(20);
+
+    // Then controller ko approximately 60 Hz par continuously poll karo.
     while (true) {
-        send_command(CMD_IDENTIFY);
-        printf("TX cmd=0x%02X  (#%lu)\n",
-            CMD_IDENTIFY, (unsigned long)n++);
-        sleep_ms(500);
-
-        send_command(CMD_RESET);
-        printf("TX cmd=0x%02X  (#%lu)\n",
-            CMD_RESET, (unsigned long)n++);
-        sleep_ms(500);
-
         send_command(CMD_POLL);
-        printf("TX cmd=0x%02X  (#%lu)\n",
-            CMD_POLL, (unsigned long)n++);
-        sleep_ms(500);
+        poll_count++;
+
+        // Serial spam kam rakhne ke liye once per second print.
+        if ((poll_count % 60u) == 0u) {
+            printf("TX polls=%lu\n", (unsigned long)poll_count);
+        }
+
+        sleep_us(16667);   // approximately 60 polls per second
     }
 }
