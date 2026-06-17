@@ -1,0 +1,35 @@
+; joybus_cmd_tx.pio - fake-console COMMAND transmitter.
+;
+; DERIVED DIRECTLY from the proven joybus_tx32.pio (analyzer-verified 1us/3us
+; bit timing). Only two changes:
+;   1. sends 8 bits (one command byte) instead of 32.
+;   2. console stop bit = 1us LOW + 2us HIGH (3us total), NOT the controller's
+;      2us-LOW stop bit.
+;
+; SM clock MUST be 8 MHz. 1 us = 8 cycles. Open-drain: toggle pindirs only.
+; The command byte is fed left-justified (in the HIGH 8 bits of the FIFO word),
+; same MSB-first scheme the controller TX uses.
+
+.program joybus_cmd_tx
+
+    pull block            ; wait for command word from the CPU (byte in bits 31..24)
+    set x, 7              ; 8 bits
+bitloop:
+    out y, 1              ; next bit, MSB first
+    jmp !y do_zero
+do_one:
+    set pindirs, 1 [7]    ; drive LOW  8 cy = 1 us
+    set pindirs, 0 [19]   ; release, HIGH (20 cy + loop overhead = 3 us)
+    jmp bit_done
+do_zero:
+    set pindirs, 1 [23]   ; drive LOW 24 cy = 3 us
+    set pindirs, 0 [4]    ; release (5 cy + loop overhead = 1 us)
+bit_done:
+    jmp x-- bitloop
+
+    ; Final data bit is missing 2 loop-overhead cycles.
+    ; At 8 MHz, nop [1] = 2 cycles = 0.25 us.
+    nop [1]
+
+    set pindirs, 1 [7]    ; console stop LOW = 1 us
+    set pindirs, 0 [15]   ; console stop HIGH = 2 us
