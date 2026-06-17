@@ -64,7 +64,7 @@ static shared_port_state_t shared_state[4];
 static uint8_t  rx_buf[300];
 static int      rx_len = 0;
 static uint32_t pkt_ok = 0, pkt_bad = 0;
-static bool     state_updated = false;     // bench-TX trigger only (Task 3 removes)
+// static bool     state_updated = false;     // bench-TX trigger only (Task 3 removes)
 
 static uint16_t crc16_ccitt(const uint8_t *d, int len) {
     uint16_t crc = 0xFFFF;
@@ -158,7 +158,7 @@ static void handle_frame(const uint8_t *f, int len) {
         // bench-TX trigger + debug, ONLY on an actual change (Task 3 deletes this).
         if (port == 0 && changed) {
             if (connected) {
-                state_updated = true;
+                // state_updated = true;
                 printf("CHG p0=%02X %02X %02X %02X conn=1 meta=%08lX t=%lu\n",
                        buttons0, buttons1, stick_x, stick_y,
                        (unsigned long)mw, (unsigned long)time_us_32());
@@ -216,11 +216,11 @@ int main() {
             ch = getchar_timeout_us(0);
         }
 
-        // Bench TX: push the SAME poll_word the console-reactive path will use.
-        if (state_updated && !pio_sm_is_tx_fifo_full(pio, sm)) {
-            state_updated = false;
-            pio_sm_put(pio, sm, shared_state[0].poll_word);   // no byte swap, no rebuild
-        }
+        // // Bench TX: push the SAME poll_word the console-reactive path will use.
+        // if (state_updated && !pio_sm_is_tx_fifo_full(pio, sm)) {
+        //     state_updated = false;
+        //     pio_sm_put(pio, sm, shared_state[0].poll_word);   // no byte swap, no rebuild
+        // }
 
         if (absolute_time_diff_us(get_absolute_time(), next_status) < 0) {
             next_status = make_timeout_time_ms(1000);
