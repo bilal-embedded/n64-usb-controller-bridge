@@ -1,4 +1,5 @@
-# Fake-console firmware for Raspberry Pi Pico W (Stage A).
+# Fake-console firmware for Raspberry Pi Pico W.
+# Stage J: response-aware single-port console test harness.
 
 cmake_minimum_required(VERSION 3.13)
 
@@ -21,7 +22,6 @@ if (EXISTS ${picoVscode})
 endif()
 # ====================================================================================
 
-# IMPORTANT: this project targets the Pico W.
 set(PICO_BOARD pico_w CACHE STRING "Board type")
 
 include(pico_sdk_import.cmake)
@@ -35,9 +35,10 @@ add_executable(fake_console
 )
 
 pico_generate_pio_header(fake_console ${CMAKE_CURRENT_LIST_DIR}/joybus_cmd_tx.pio)
+pico_generate_pio_header(fake_console ${CMAKE_CURRENT_LIST_DIR}/joybus_controller_reply.pio)
 
 pico_set_program_name(fake_console "fake_console")
-pico_set_program_version(fake_console "0.1")
+pico_set_program_version(fake_console "0.2")
 
 pico_enable_stdio_uart(fake_console 0)
 pico_enable_stdio_usb(fake_console 1)

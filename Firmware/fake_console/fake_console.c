@@ -1,23 +1,28 @@
-// fake_console.c - Stage A: minimal N64 fake-console command sender.
+// fake_console.c - Stage J2: response-aware single-port N64 console test.
 //
-// Sends Joybus command 0x00 (identify) once every 500 ms on GPIO15, using the
-// console command-TX PIO. Bridge is passive in Stage A; we only verify the
-// command WAVEFORM on the logic analyzer. No RX of the bridge's reply yet.
+// BOARD: Raspberry Pi Pico W
+// SHARED JOYBUS LINE: GPIO15 with an external pull-up and common ground.
 //
-// BOARD: Raspberry Pi Pico W. Build with PICO_BOARD=pico_w.
-//   NOTE: the Pico W onboard LED is on the CYW43 chip, NOT GPIO25. This program
-//   uses NO onboard LED, so we avoid cyw43 entirely. Joybus uses a normal GPIO.
+// Automatic hot-plug profile:
+//   - Send 0x00 identify while SEARCHING.
+//   - After a valid 05 00 xx reply, poll with 0x01 at approximately 60 Hz.
+//   - After three consecutive missing poll replies, return to SEARCHING.
+//   - Retry 0x00 every 500 ms until the controller responds again.
 //
-// Command byte is fed LEFT-JUSTIFIED: the PIO shifts out the top 8 bits
-// (bits 31..24) MSB-first, so we put the command in the high byte: cmd << 24.
+// The 500 ms identify retry interval and three-miss threshold are bench-test
+// policies. They are not claimed as universal timing used by every N64 title.
 
 #include <stdio.h>
+#include <stdbool.h>
 #include <stdint.h>
+
 #include "pico/stdlib.h"
 #include "pico/stdio_usb.h"
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
+
 #include "joybus_cmd_tx.pio.h"
+#include "joybus_controller_reply.pio.h"
 
 #define DATA_PIN 15
 
@@ -25,81 +30,391 @@
 #define CMD_RESET    0xFF
 #define CMD_POLL     0x01
 
-static PIO  pio = pio0;
-static uint sm  = 0;
+#define FIRST_IDENTIFY_DELAY_US 500000u
+#define IDENTIFY_RETRY_US       500000u
+#define REPLY_TIMEOUT_US           500u
+#define POLL_PERIOD_US           16667u
+#define MAX_MISSED_POLLS             3u
 
-static void send_command(uint8_t cmd) {
-    // left-justify: command occupies bits 31..24, the PIO shifts MSB-first
-    pio_sm_put_blocking(pio, sm, ((uint32_t)cmd) << 24);
+#define CONSOLE_COMMAND_SM  0u
+#define CONTROLLER_REPLY_SM 1u
+
+typedef enum {
+    STATE_SEARCHING = 0,
+    STATE_CONNECTED = 1
+} console_state_t;
+
+typedef struct {
+    uint32_t identify_attempts;
+    uint32_t identify_ok;
+    uint32_t identify_invalid;
+    uint32_t poll_attempts;
+    uint32_t poll_ok;
+    uint32_t reply_timeouts;
+    uint32_t disconnect_events;
+    uint32_t reconnect_events;
+} console_stats_t;
+
+static PIO pio = pio0;
+static uint command_sm = CONSOLE_COMMAND_SM;
+static uint reply_sm = CONTROLLER_REPLY_SM;
+static uint command_offset;
+static uint reply_offset;
+
+static console_state_t state = STATE_SEARCHING;
+static console_stats_t stats;
+
+static bool automatic_mode = true;
+static bool last_transaction_had_reply = false;
+static bool last_poll_valid = false;
+static bool has_connected_once = false;
+
+static uint8_t consecutive_poll_misses = 0;
+static uint32_t last_poll_word = 0;
+
+static uint64_t next_identify_us;
+static uint64_t next_poll_us;
+static uint64_t next_status_us;
+
+static const char *state_name(void) {
+    return state == STATE_CONNECTED ? "CONNECTED" : "SEARCHING";
 }
 
-int main() {
+static void print_help(void) {
+    printf("\nCommands:\n");
+    printf("  a  toggle automatic hot-plug mode\n");
+    printf("  i  send one identify/status command (0x00)\n");
+    printf("  x  send one reset command (0xFF)\n");
+    printf("  p  send one poll command (0x01)\n");
+    printf("  s  print status\n");
+    printf("  h  print help\n\n");
+}
+
+static void print_status(void) {
+    printf(
+        "status state=%s auto=%u id=%lu/%lu invalid=%lu "
+        "poll=%lu/%lu timeouts=%lu disconnects=%lu reconnects=%lu "
+        "misses=%u last_reply=%u",
+        state_name(),
+        automatic_mode ? 1u : 0u,
+        (unsigned long)stats.identify_ok,
+        (unsigned long)stats.identify_attempts,
+        (unsigned long)stats.identify_invalid,
+        (unsigned long)stats.poll_ok,
+        (unsigned long)stats.poll_attempts,
+        (unsigned long)stats.reply_timeouts,
+        (unsigned long)stats.disconnect_events,
+        (unsigned long)stats.reconnect_events,
+        consecutive_poll_misses,
+        last_transaction_had_reply ? 1u : 0u
+    );
+
+    if (last_poll_valid) {
+        printf(" last_poll=%02lX %02lX %02lX %02lX",
+               (unsigned long)((last_poll_word >> 24) & 0xFFu),
+               (unsigned long)((last_poll_word >> 16) & 0xFFu),
+               (unsigned long)((last_poll_word >> 8) & 0xFFu),
+               (unsigned long)(last_poll_word & 0xFFu));
+    }
+
+    printf("\n");
+}
+
+static void reset_reply_capture(void) {
+    pio_sm_set_enabled(pio, reply_sm, false);
+    pio_sm_clear_fifos(pio, reply_sm);
+    pio_sm_restart(pio, reply_sm);
+    pio_sm_clkdiv_restart(pio, reply_sm);
+    pio_sm_exec(pio, reply_sm, pio_encode_jmp(reply_offset));
+    pio_sm_set_enabled(pio, reply_sm, true);
+    pio_interrupt_clear(pio, 0);
+}
+
+static bool joybus_transaction(uint8_t command, uint expected_bits, uint32_t *reply_word) {
+    if (expected_bits == 0u || expected_bits > 32u || reply_word == NULL) {
+        return false;
+    }
+
+    reset_reply_capture();
+
+    pio_sm_put_blocking(pio, reply_sm, expected_bits - 1u);
+    pio_sm_put_blocking(pio, command_sm, ((uint32_t)command) << 24);
+
+    absolute_time_t deadline = make_timeout_time_us(REPLY_TIMEOUT_US);
+
+    while (pio_sm_is_rx_fifo_empty(pio, reply_sm)) {
+        if (time_reached(deadline)) {
+            stats.reply_timeouts++;
+            last_transaction_had_reply = false;
+            reset_reply_capture();
+            return false;
+        }
+        tight_loop_contents();
+    }
+
+    *reply_word = pio_sm_get(pio, reply_sm);
+    last_transaction_had_reply = true;
+    return true;
+}
+
+static bool identify_once(uint8_t command, bool print_result) {
+    uint32_t word = 0;
+    stats.identify_attempts++;
+
+    if (!joybus_transaction(command, 24u, &word)) {
+        if (print_result) {
+            printf("%s timeout\n", command == CMD_RESET ? "RESET" : "IDENTIFY");
+        }
+        return false;
+    }
+
+    uint8_t id0 = (uint8_t)((word >> 16) & 0xFFu);
+    uint8_t id1 = (uint8_t)((word >> 8) & 0xFFu);
+    uint8_t status = (uint8_t)(word & 0xFFu);
+
+    if (id0 != 0x05u || id1 != 0x00u) {
+        stats.identify_invalid++;
+        if (print_result) {
+            printf("%s invalid: %02X %02X %02X\n",
+                   command == CMD_RESET ? "RESET" : "IDENTIFY",
+                   id0, id1, status);
+        }
+        return false;
+    }
+
+    stats.identify_ok++;
+
+    if (print_result) {
+        printf("%s OK: %02X %02X %02X\n",
+               command == CMD_RESET ? "RESET" : "IDENTIFY",
+               id0, id1, status);
+    }
+
+    return true;
+}
+
+static bool poll_once(bool print_result) {
+    uint32_t word = 0;
+    stats.poll_attempts++;
+
+    if (!joybus_transaction(CMD_POLL, 32u, &word)) {
+        if (print_result) {
+            printf("POLL timeout\n");
+        }
+        return false;
+    }
+
+    stats.poll_ok++;
+    last_poll_word = word;
+    last_poll_valid = true;
+
+    if (print_result) {
+        printf("POLL OK: %02lX %02lX %02lX %02lX\n",
+               (unsigned long)((word >> 24) & 0xFFu),
+               (unsigned long)((word >> 16) & 0xFFu),
+               (unsigned long)((word >> 8) & 0xFFu),
+               (unsigned long)(word & 0xFFu));
+    }
+
+    return true;
+}
+
+static void enter_searching(uint64_t now, const char *reason, bool count_disconnect) {
+    if (count_disconnect && state == STATE_CONNECTED) {
+        stats.disconnect_events++;
+    }
+
+    state = STATE_SEARCHING;
+    consecutive_poll_misses = 0;
+    next_identify_us = now + IDENTIFY_RETRY_US;
+
+    printf("STATE SEARCHING");
+    if (reason != NULL) {
+        printf(" (%s)", reason);
+    }
+    printf("\n");
+}
+
+static void enter_connected(uint64_t now) {
+    if (has_connected_once) {
+        stats.reconnect_events++;
+    } else {
+        has_connected_once = true;
+    }
+
+    state = STATE_CONNECTED;
+    consecutive_poll_misses = 0;
+    next_poll_us = now + POLL_PERIOD_US;
+    printf("STATE CONNECTED\n");
+}
+
+static void restart_automatic_mode(uint64_t now) {
+    consecutive_poll_misses = 0;
+    last_transaction_had_reply = false;
+    state = STATE_SEARCHING;
+    next_identify_us = now;
+    next_poll_us = now + POLL_PERIOD_US;
+    printf("AUTO profile restarted\n");
+}
+
+static void service_automatic_mode(uint64_t now) {
+    if (!automatic_mode) {
+        return;
+    }
+
+    if (state == STATE_SEARCHING) {
+        if (now < next_identify_us) {
+            return;
+        }
+
+        bool identified = identify_once(CMD_IDENTIFY, true);
+        now = time_us_64();
+
+        if (identified) {
+            enter_connected(now);
+        } else {
+            next_identify_us = now + IDENTIFY_RETRY_US;
+        }
+        return;
+    }
+
+    if (now < next_poll_us) {
+        return;
+    }
+
+    bool poll_ok = poll_once(false);
+    now = time_us_64();
+
+    if (poll_ok) {
+        consecutive_poll_misses = 0;
+    } else {
+        consecutive_poll_misses++;
+
+        if (consecutive_poll_misses >= MAX_MISSED_POLLS) {
+            enter_searching(now, "three poll replies missed", true);
+            return;
+        }
+    }
+
+    do {
+        next_poll_us += POLL_PERIOD_US;
+    } while (next_poll_us <= now);
+}
+
+static void service_terminal(void) {
+    int ch = getchar_timeout_us(0);
+
+    while (ch != PICO_ERROR_TIMEOUT) {
+        switch (ch) {
+            case 'a':
+            case 'A':
+                automatic_mode = !automatic_mode;
+                printf("AUTO %s\n", automatic_mode ? "ON" : "OFF");
+                if (automatic_mode) {
+                    restart_automatic_mode(time_us_64());
+                }
+                break;
+
+            case 'i':
+            case 'I':
+                (void)identify_once(CMD_IDENTIFY, true);
+                break;
+
+            case 'x':
+            case 'X':
+                (void)identify_once(CMD_RESET, true);
+                break;
+
+            case 'p':
+            case 'P':
+                (void)poll_once(true);
+                break;
+
+            case 's':
+            case 'S':
+                print_status();
+                break;
+
+            case 'h':
+            case 'H':
+            case '?':
+                print_help();
+                break;
+
+            case ' ':
+            case '\t':
+            case '\r':
+            case '\n':
+                break;
+
+            default:
+                // Ignore control-key bytes such as Ctrl+A and Ctrl+C.
+                if (ch >= 32 && ch <= 126) {
+                    printf("Unknown command '%c'. Press h for help.\n", (char)ch);
+                }
+                break;
+        }
+
+        ch = getchar_timeout_us(0);
+    }
+}
+
+int main(void) {
     stdio_init_all();
     stdio_set_translate_crlf(&stdio_usb, false);
 
-    uint offset = pio_add_program(pio, &joybus_cmd_tx_program);
+    command_offset = pio_add_program(pio, &joybus_cmd_tx_program);
+    reply_offset = pio_add_program(pio, &joybus_controller_reply_program);
 
     pio_gpio_init(pio, DATA_PIN);
-    // External 1k pull-up holds the shared Joybus line HIGH.
-    // gpio_pull_up(DATA_PIN);
-    pio_sm_set_pins_with_mask(pio, sm, 0, 1u << DATA_PIN);     // preload value LOW
-    pio_sm_set_pindirs_with_mask(pio, sm, 0, 1u << DATA_PIN);  // start as input (Hi-Z)
 
-    pio_sm_config c = joybus_cmd_tx_program_get_default_config(offset);
-    sm_config_set_set_pins(&c, DATA_PIN, 1);
-    sm_config_set_out_shift(&c, false, false, 32); // shift LEFT (MSB first), no autopull
-    sm_config_set_clkdiv(&c, (float)clock_get_hz(clk_sys) / 8000000.0f); // 8 MHz
-    pio_sm_init(pio, sm, offset, &c);
-    pio_sm_set_enabled(pio, sm, true);
+    pio_sm_set_pins_with_mask(pio, command_sm, 0, 1u << DATA_PIN);
+    pio_sm_set_pindirs_with_mask(pio, command_sm, 0, 1u << DATA_PIN);
 
-    // Stage A -  send 0x00 every 500ms
-    // uint32_t n = 0;
-    // while (true) {
-    //     send_command(CMD_IDENTIFY);               // 0x00 every 500 ms
-    //     printf("TX cmd=0x%02X  (#%lu)\n", CMD_IDENTIFY, (unsigned long)n++);
-    //     sleep_ms(500);
-    // }
+    pio_sm_config command_config =
+        joybus_cmd_tx_program_get_default_config(command_offset);
+    sm_config_set_set_pins(&command_config, DATA_PIN, 1);
+    sm_config_set_out_shift(&command_config, false, false, 32);
+    sm_config_set_clkdiv(
+        &command_config,
+        (float)clock_get_hz(clk_sys) / 8000000.0f
+    );
+    pio_sm_init(pio, command_sm, command_offset, &command_config);
+    pio_sm_set_enabled(pio, command_sm, true);
 
-    // uint32_t n = 0;
+    pio_sm_config reply_config =
+        joybus_controller_reply_program_get_default_config(reply_offset);
+    sm_config_set_in_pins(&reply_config, DATA_PIN);
+    sm_config_set_in_shift(&reply_config, false, false, 32);
+    sm_config_set_clkdiv(
+        &reply_config,
+        (float)clock_get_hz(clk_sys) / 8000000.0f
+    );
+    pio_sm_init(pio, reply_sm, reply_offset, &reply_config);
+    pio_sm_set_enabled(pio, reply_sm, true);
 
-    // while (true) {
-    //     send_command(CMD_IDENTIFY);
-    //     printf("TX cmd=0x%02X  (#%lu)\n",
-    //         CMD_IDENTIFY, (unsigned long)n++);
-    //     sleep_ms(500);
+    printf("\nN64 fake console - response-aware hot-plug test\n");
+    printf("GPIO%d, automatic hot-plug mode enabled\n", DATA_PIN);
+    print_help();
 
-    //     send_command(CMD_RESET);
-    //     printf("TX cmd=0x%02X  (#%lu)\n",
-    //         CMD_RESET, (unsigned long)n++);
-    //     sleep_ms(500);
+    uint64_t now = time_us_64();
 
-    //     send_command(CMD_POLL);
-    //     printf("TX cmd=0x%02X  (#%lu)\n",
-    //         CMD_POLL, (unsigned long)n++);
-    //     sleep_ms(500);
-    // }
+    next_identify_us = FIRST_IDENTIFY_DELAY_US;
+    next_poll_us = now + POLL_PERIOD_US;
+    next_status_us = now + 1000000u;
 
-    uint32_t poll_count = 0;
-
-    // Bridge and USB devices ko startup ka time do.
-    sleep_ms(1000);
-
-    // Real console ki tarah pehle controller identify karo.
-    send_command(CMD_IDENTIFY);
-    printf("TX initial identify cmd=0x00\n");
-
-    sleep_ms(20);
-
-    // Then controller ko approximately 60 Hz par continuously poll karo.
     while (true) {
-        send_command(CMD_POLL);
-        poll_count++;
+        service_terminal();
 
-        // Serial spam kam rakhne ke liye once per second print.
-        if ((poll_count % 60u) == 0u) {
-            printf("TX polls=%lu\n", (unsigned long)poll_count);
+        now = time_us_64();
+        service_automatic_mode(now);
+
+        now = time_us_64();
+        if (now >= next_status_us) {
+            print_status();
+            next_status_us = now + 1000000u;
         }
 
-        sleep_us(16667);   // approximately 60 polls per second
+        tight_loop_contents();
     }
 }
