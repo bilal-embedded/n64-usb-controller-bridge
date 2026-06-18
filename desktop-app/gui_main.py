@@ -15,6 +15,7 @@ Gamepads work even unfocused (SDL background-events flag in input_poller.py).
 """
 
 import sys
+import time
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QHBoxLayout, QPushButton, QComboBox, QLabel,
                                QTableWidget, QTableWidgetItem, QFileDialog,
@@ -117,18 +118,62 @@ class MainWindow(QMainWindow):
             self.held_keys.clear()
         super().changeEvent(event)
 
+    def closeEvent(self, event):
+        self._disconnect_pico(notify_pico=True)
+        event.accept()
+
     # ---------- serial ----------
     def refresh_ports(self):
         self.port_box.clear()
         for p in list_ports.comports():
             self.port_box.addItem(p.device)
 
+    def _disconnect_pico(self, notify_pico=True):
+        """Safely mark Port 0 disconnected, then close the serial link."""
+        link = self.link
+
+        # Prevent the 60 Hz tick from sending another connected=True packet.
+        self.link = None
+        self.held_keys.clear()
+
+        if link:
+            try:
+                if notify_pico and link.ser.is_open:
+                    # Send more than once because an old partial serial frame may
+                    # cause the first complete packet to be used only for resync.
+                    for _ in range(3):
+                        link.send_input_state(
+                            port=0,
+                            connected=False,
+                            buttons1=0,
+                            buttons2=0,
+                            stick_x=0,
+                            stick_y=0,
+                        )
+                        link.ser.flush()
+                        time.sleep(0.03)
+
+                    # Give USB CDC enough time to deliver the final frame.
+                    time.sleep(0.05)
+
+            except Exception:
+                # Cable removal or an already-broken link must not block closing.
+                pass
+
+            finally:
+                try:
+                    link.ser.close()
+                except Exception:
+                    pass
+
+        self.btn_connect.setText("Connect")
+        self.pico_state_label.setText("Pico state: disconnected")
+        self.pico_health_label.setText("Pico link: not connected")
+
+
     def toggle_connect(self):
         if self.link:
-            self.link.ser.close(); self.link = None
-            self.btn_connect.setText("Connect")
-            self.pico_state_label.setText("Pico state: no change received")
-            self.pico_health_label.setText("Pico link: not connected")
+            self._disconnect_pico(notify_pico=True)
             return
         port = self.port_box.currentText()
         if not port:
@@ -235,9 +280,8 @@ class MainWindow(QMainWindow):
                             # Update link counters separately without hiding the state.
                             self.pico_health_label.setText("Pico link: " + line[3:])
             except Exception as e:
+                self._disconnect_pico(notify_pico=False)
                 self.pico_health_label.setText(f"Pico link: ERROR {e}")
-                self.link = None
-                self.btn_connect.setText("Connect")
 
 
 if __name__ == "__main__":
