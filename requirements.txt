@@ -1,7 +1,10 @@
+# Tested environment: Windows 10 with Python 3.13.14
 # Desktop application runtime dependencies
+
 PySide6==6.11.1
 pygame==2.6.1
 pyserial==3.5
 
-# Desktop/unit test tooling
+# Automated test tooling
+
 pytest==9.1.0

@@ -1,3 +1,4 @@
+
 # N64 USB Controller Bridge
 
 A desktop-to-Raspberry Pi Pico system that converts keyboard or USB game-controller input into Nintendo 64 controller responses on real Joybus controller lines.
@@ -1109,70 +1110,44 @@ git diff --check
 
 ---
 
-## 22. Immediate Next Steps
+## 22. Next Steps
 
-### Step 1 - Complete RC1 documentation and packaging
+### Step 1 - Client Real-N64 Test
 
-- Finalize `requirements.txt`
-- Add a separate development requirements file if needed
-- Add/update `.gitignore` for machine-specific profiles
-- Create `CLIENT_TEST_GUIDE.md`
-- Document wiring and client feedback procedure
-- Package the verified Bridge UF2
-- Include rollback instructions
-- Record the tested commit hash
-
-### Step 2 - Final regression
-
-Repeat:
-
-- 61 automated tests
-- HELLO handshake
-- Heartbeat health
-- Physical Keyboard 1 isolation
-- Physical Keyboard 2 isolation
-- Neutral state
-- A button
-- D-Pad
-- Analog state
-- GUI disconnect
-- Forced host termination
-- Fake-console re-identification
-- Reconnect recovery
-
-### Step 3 - Client real-N64 test
-
-The client should test Port 1 on a real console.
+The client should test Port 1 on a real Nintendo 64 console.
 
 Required checks:
 
-- Console detects the controller
-- Neutral state is stable
-- A, B, Z, Start, D-Pad, L, R, and C-buttons work
-- Analog stick directions and range work
-- No random input
-- No lock-up during repeated gameplay polls
-- Disconnect/reconnect behavior
-- Multiple games if available
-- Logic-analyzer capture if detection fails
+* Confirm that the console detects the bridge as a controller.
+* Confirm that the neutral controller state is stable.
+* Test A, B, Z, Start, D-Pad, L, R, and all C-buttons.
+* Test analog-stick movement in all directions.
+* Confirm that there are no random or stuck inputs.
+* Confirm that the controller remains responsive during continuous gameplay.
+* Test GUI disconnect and reconnect behavior.
+* Test the bridge with multiple games, if available.
+* Capture the Joybus line with a logic analyzer if the console does not detect the controller or if any input behaves incorrectly.
+* Record the game name, console model, observed behavior, and any captured timing information.
 
-### Step 4 - After real-console pass
+The current RC1 build has been validated using the response-aware fake console and logic analyzer, but the real Nintendo 64 remains the final validation gate.
 
-Implement:
+### Step 2 - After Real-Console Pass
 
-1. Controller Pak
-2. Rumble Pak
-3. Pak CRC and address handling
+After Port 1 is accepted and works correctly on a real Nintendo 64, continue with:
+
+1. Controller Pak support
+2. Rumble Pak support
+3. Controller Pak address CRC and data CRC
 4. Pak RAM, dirty tracking, DMA, and desktop persistence
 5. Actual physical Ports 2-4
-6. Four-port concurrency and cross-port isolation
-7. Final production packaging
+6. Four-port concurrency and cross-port isolation testing
+7. Final production packaging and client release
 
-This order prevents multiplying an unverified timing design across four ports before a real N64 accepts Port 1.
+This order prevents an unverified timing design from being duplicated across four physical ports before a real Nintendo 64 accepts Port 1.
 
 ---
 
-## 23. Supervisor Review Summary
+## 23. Review Summary
 
 ### Completed
 
