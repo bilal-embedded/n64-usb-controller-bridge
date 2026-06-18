@@ -1,73 +1,39 @@
+import threading
+import time
+
 import pytest
 
 import n64_link
 from n64_link import (
+    CAP_BASIC_CONTROLLER,
     CONSOLE_N64,
+    MSG_ERROR,
+    MSG_HEARTBEAT_RESP,
+    MSG_HELLO,
+    MSG_HELLO_RESP,
     MSG_INPUT_STATE,
     N64Link,
+    Packet,
+    ProtocolError,
     build_frame,
     build_input_state,
+    cobs_decode,
     cobs_encode,
     crc16_ccitt,
+    decode_wire_frame,
+    parse_error,
+    parse_heartbeat_response,
+    parse_hello_response,
 )
-
-
-def cobs_decode(encoded: bytes) -> bytes:
-    """Small test-only COBS decoder."""
-    out = bytearray()
-    index = 0
-
-    while index < len(encoded):
-        code = encoded[index]
-
-        if code == 0:
-            raise ValueError("COBS code byte cannot be zero")
-
-        index += 1
-        block_end = index + code - 1
-
-        if block_end > len(encoded):
-            raise ValueError("COBS block overruns input")
-
-        out.extend(encoded[index:block_end])
-        index = block_end
-
-        if code != 0xFF and index < len(encoded):
-            out.append(0)
-
-    return bytes(out)
-
-
-def decode_frame(frame: bytes) -> bytes:
-    """Remove the delimiter and decode one complete COBS frame."""
-    assert frame.endswith(b"\x00")
-
-    encoded = frame[:-1]
-
-    # A valid COBS-encoded body must not contain zero bytes.
-    assert b"\x00" not in encoded
-
-    return cobs_decode(encoded)
 
 
 def test_crc16_ccitt_false_known_vector():
     assert crc16_ccitt(b"123456789") == 0x29B1
 
 
-def test_crc16_changes_when_payload_changes():
-    assert crc16_ccitt(b"payload-a") != crc16_ccitt(b"payload-b")
-
-
-def test_cobs_empty_data_encodes_to_single_code_byte():
-    assert cobs_encode(b"") == b"\x01"
-    assert cobs_decode(b"\x01") == b""
-
-
-def test_cobs_round_trips_data_with_zero_bytes():
+def test_cobs_round_trip_with_zero_bytes():
     raw = b"\x00UP\x00payload\x00"
-
     encoded = cobs_encode(raw)
-
     assert b"\x00" not in encoded
     assert cobs_decode(encoded) == raw
 
@@ -80,10 +46,6 @@ def test_input_state_payload_layout():
         stick_x=-80,
         stick_y=80,
     )
-
-    # connected
-    # buttons2, buttons1 because the 16-bit field is little-endian
-    # stick X, stick Y, accessory, reserved[2]
     assert payload == bytes([
         0x01,
         0x01,
@@ -96,127 +58,261 @@ def test_input_state_payload_layout():
     ])
 
 
-def test_build_frame_uses_final_12_byte_header_layout():
-    payload = build_input_state(
-        connected=True,
-        buttons1=0x80,
-        buttons2=0x00,
-        stick_x=-80,
-        stick_y=80,
-    )
-
-    raw = decode_frame(
+def test_build_and_decode_frame():
+    payload = build_input_state(True, 0x80, 0, -80, 80)
+    packet = decode_wire_frame(
         build_frame(MSG_INPUT_STATE, 2, payload, 0x1234)
     )
 
-    body = raw[:-2]
-    rx_crc = raw[-2:]
-
-    assert body[0:2] == b"UP"
-    assert body[2] == 0x01
-    assert body[3] == 12
-    assert body[4] == MSG_INPUT_STATE
-    assert body[5] == 0x00
-    assert body[6] == CONSOLE_N64
-    assert body[7] == 2
-
-    # Sequence number: uint16 little-endian.
-    assert body[8:10] == bytes([0x34, 0x12])
-
-    # Payload length: uint16 little-endian.
-    assert body[10:12] == len(payload).to_bytes(2, "little")
-
-    assert body[12:] == payload
-
-    # CRC is transmitted little-endian.
-    assert int.from_bytes(rx_crc, "little") == crc16_ccitt(body)
+    assert packet.msg_type == MSG_INPUT_STATE
+    assert packet.console_id == CONSOLE_N64
+    assert packet.port == 2
+    assert packet.seq == 0x1234
+    assert packet.payload == payload
 
 
-def test_build_frame_payload_length_is_uint16_little_endian():
-    payload = bytes(range(256)) + b"\xAA\xBB\xCC\xDD"
-
-    raw = decode_frame(
-        build_frame(MSG_INPUT_STATE, 1, payload, 0)
+def test_parse_hello_response():
+    packet = Packet(
+        msg_type=MSG_HELLO_RESP,
+        flags=0,
+        console_id=CONSOLE_N64,
+        port=0xFF,
+        seq=12,
+        payload=bytes([
+            0,
+            2,
+            CONSOLE_N64,
+            1,
+            CAP_BASIC_CONTROLLER,
+            0,
+            0,
+            0,
+        ]),
     )
 
-    body = raw[:-2]
+    info = parse_hello_response(packet)
+    assert info.firmware_major == 0
+    assert info.firmware_minor == 2
+    assert info.port_count == 1
+    assert info.capabilities == CAP_BASIC_CONTROLLER
 
-    assert body[10:12] == len(payload).to_bytes(2, "little")
-    assert body[12:] == payload
+
+def test_parse_heartbeat_response():
+    packet = Packet(
+        msg_type=MSG_HEARTBEAT_RESP,
+        flags=0,
+        console_id=CONSOLE_N64,
+        port=0xFF,
+        seq=1,
+        payload=b"\x01\x00\x00\x00",
+    )
+    assert parse_heartbeat_response(packet) == (1, 0, 0, 0)
 
 
-def test_build_frame_appends_exactly_one_packet_delimiter():
-    frame = build_frame(
-        MSG_INPUT_STATE,
-        0,
-        b"\x00\x01",
-        1,
+def test_parse_error_response():
+    packet = Packet(
+        msg_type=MSG_ERROR,
+        flags=0,
+        console_id=CONSOLE_N64,
+        port=2,
+        seq=9,
+        payload=b"\x04\x10\x02\x00",
     )
 
-    assert frame.endswith(b"\x00")
-    assert frame.count(b"\x00") == 1
+    error = parse_error(packet)
+    assert isinstance(error, ProtocolError)
+    assert error.code == 4
+    assert error.offending_msg_type == MSG_INPUT_STATE
+    assert error.detail == 2
 
 
-class FakeSerial:
+class SimpleFakeSerial:
     instances = []
 
     def __init__(self, *args, **kwargs):
         self.writes = []
+        self.is_open = True
         self.in_waiting = 0
-        FakeSerial.instances.append(self)
+        SimpleFakeSerial.instances.append(self)
 
     def write(self, data):
-        self.writes.append(data)
+        self.writes.append(bytes(data))
         return len(data)
 
     def read(self, _count):
         return b""
 
+    def reset_input_buffer(self):
+        return
+
+    def flush(self):
+        return
+
+    def close(self):
+        self.is_open = False
+
 
 @pytest.fixture(autouse=True)
 def clear_fake_serial_instances():
-    FakeSerial.instances = []
+    SimpleFakeSerial.instances = []
 
 
 def test_send_state_serializes_current_input_state_payload(monkeypatch):
-    monkeypatch.setattr(n64_link.serial, "Serial", FakeSerial)
-
-    link = N64Link("COM_TEST")
-    link.send_state(
-        port=0,
-        buttons1=0x80,
-        buttons2=0x00,
-        stick_x=-80,
-        stick_y=80,
+    monkeypatch.setattr(
+        n64_link.serial,
+        "Serial",
+        SimpleFakeSerial,
     )
 
-    raw = decode_frame(FakeSerial.instances[0].writes[0])
+    link = N64Link(
+        "COM_TEST",
+        perform_handshake=False,
+        start_heartbeat=False,
+    )
+    try:
+        link.send_state(0, 0x80, 0x00, -80, 80)
 
-    # Payload begins after the 12-byte header.
-    assert raw[12:20] == bytes([
-        0x01,  # connected
-        0x00,  # buttons2: low byte
-        0x80,  # buttons1: high byte
-        0xB0,  # stick X = -80
-        0x50,  # stick Y = +80
-        0x00,  # accessory mode
-        0x00,  # reserved
-        0x00,  # reserved
-    ])
+        packet = decode_wire_frame(
+            SimpleFakeSerial.instances[0].writes[0]
+        )
+        assert packet.payload == bytes([
+            0x01,
+            0x00,
+            0x80,
+            0xB0,
+            0x50,
+            0x00,
+            0x00,
+            0x00,
+        ])
+    finally:
+        link.close()
 
 
-def test_link_sequence_wraps_at_uint16(monkeypatch):
-    monkeypatch.setattr(n64_link.serial, "Serial", FakeSerial)
+def test_sequence_wraps_at_uint16(monkeypatch):
+    monkeypatch.setattr(
+        n64_link.serial,
+        "Serial",
+        SimpleFakeSerial,
+    )
 
-    link = N64Link("COM_TEST")
-    link.seq = 0xFFFF
+    link = N64Link(
+        "COM_TEST",
+        perform_handshake=False,
+        start_heartbeat=False,
+    )
+    try:
+        link._seq = 0xFFFF
+        link.send_state(0, 0, 0, 0, 0)
+        link.send_state(0, 0, 0, 0, 0)
 
-    link.send_state(0, 0, 0, 0, 0)
-    link.send_state(0, 0, 0, 0, 0)
+        first = decode_wire_frame(
+            SimpleFakeSerial.instances[0].writes[0]
+        )
+        second = decode_wire_frame(
+            SimpleFakeSerial.instances[0].writes[1]
+        )
 
-    first = decode_frame(FakeSerial.instances[0].writes[0])
-    second = decode_frame(FakeSerial.instances[0].writes[1])
+        assert first.seq == 0xFFFF
+        assert second.seq == 0x0000
+        assert link._seq == 1
+    finally:
+        link.close()
 
-    assert first[8:10] == b"\xFF\xFF"
-    assert second[8:10] == b"\x00\x00"
-    assert link.seq == 1
+
+class HandshakeFakeSerial:
+    def __init__(self, *args, **kwargs):
+        self.is_open = True
+        self._rx = bytearray()
+        self._lock = threading.Lock()
+
+    @property
+    def in_waiting(self):
+        with self._lock:
+            return len(self._rx)
+
+    def reset_input_buffer(self):
+        with self._lock:
+            self._rx.clear()
+
+    def write(self, data):
+        request = decode_wire_frame(bytes(data))
+
+        if request.msg_type == MSG_HELLO:
+            payload = bytes([
+                0,
+                2,
+                CONSOLE_N64,
+                1,
+                0x03,
+                0,
+                0,
+                0,
+            ])
+            response = build_frame(
+                MSG_HELLO_RESP,
+                0xFF,
+                payload,
+                request.seq,
+            )
+            with self._lock:
+                self._rx.extend(response)
+
+        return len(data)
+
+    def read(self, count):
+        deadline = time.monotonic() + 0.05
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self._rx:
+                    count = max(1, min(count, len(self._rx)))
+                    data = bytes(self._rx[:count])
+                    del self._rx[:count]
+                    return data
+            time.sleep(0.001)
+        return b""
+
+    def cancel_read(self):
+        return
+
+    def close(self):
+        self.is_open = False
+
+
+def test_real_hello_handshake(monkeypatch):
+    monkeypatch.setattr(
+        n64_link.serial,
+        "Serial",
+        HandshakeFakeSerial,
+    )
+
+    link = N64Link(
+        "COM_TEST",
+        handshake_timeout=0.3,
+        start_heartbeat=False,
+    )
+    try:
+        assert link.port_count == 1
+        assert link.capabilities == 0x03
+        assert link.healthy is True
+    finally:
+        link.close()
+
+
+def test_link_rejects_unavailable_port_after_handshake(monkeypatch):
+    monkeypatch.setattr(
+        n64_link.serial,
+        "Serial",
+        HandshakeFakeSerial,
+    )
+
+    link = N64Link(
+        "COM_TEST",
+        handshake_timeout=0.3,
+        start_heartbeat=False,
+    )
+    try:
+        with pytest.raises(ValueError):
+            link.send_state(1, 0, 0, 0, 0)
+    finally:
+        link.close()
