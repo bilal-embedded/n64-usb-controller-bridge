@@ -1,291 +1,878 @@
 """
-gui_main.py - N64 Bridge mapping GUI, version 1.1
+N64 Bridge desktop GUI - RC1 client-test build.
 
-Run:  py -3.13 gui_main.py        (from the desktop-app folder)
+Main-window design:
+  - Binary HELLO handshake before the Pico is considered connected.
+  - Four visible N64 port cards.
+  - Each port has an independent Settings window.
+  - Firmware-reported port_count controls which ports are active.
+  - Windows Raw Input can distinguish multiple physical keyboards.
+  - Existing safe disconnect behavior is retained.
 
-v1.1 changes vs v1:
-  - FIX: keys no longer get stuck when the window loses focus (file dialog,
-    alt-tab). held_keys is cleared on window deactivation.
-  - Keeps all focus fixes: every interactive widget is NoFocus so the main
-    window owns the keyboard; Space no longer activates buttons/dropdowns.
-
-v1 scope (unchanged): one N64 port, click-to-bind, JSON profiles, 60 Hz sender.
-Keyboard works only while this window is the active window (stated to client).
-Gamepads work even unfocused (SDL background-events flag in input_poller.py).
+RC1 firmware reports port_count=1, so Port 1 is active and Ports 2-4 are
+visible as future-ready but unavailable.
 """
 
+from __future__ import annotations
+
+from dataclasses import dataclass
 import sys
 import time
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
-                               QHBoxLayout, QPushButton, QComboBox, QLabel,
-                               QTableWidget, QTableWidgetItem, QFileDialog,
-                               QHeaderView)
-from PySide6.QtCore import QTimer, Qt, QEvent
+from typing import Optional
+
+from PySide6.QtCore import QEvent, QTimer, Qt
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMainWindow,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 from serial.tools import list_ports
 
-from mapping_model import MappingModel, ALL_TARGETS, ANALOG_STICK
-from input_poller import InputPoller, detect_new_input
-from n64_link import N64Link
+from device_manager import DeviceManager
+from input_poller import detect_new_input
+from mapping_model import (
+    ALL_TARGETS,
+    ANALOG_STICK,
+    MappingModel,
+)
+from n64_link import (
+    ACC_NONE,
+    MSG_ERROR,
+    N64Link,
+    ProtocolError,
+    parse_error,
+)
+
+
+@dataclass
+class PortRuntime:
+    port_id: int
+    model: MappingModel
+    supported: bool = False
+    last_state: tuple = (0, 0, 0, 0)
+    settings_dialog: Optional["PortSettingsDialog"] = None
+    card_status: Optional[QLabel] = None
+    card_device: Optional[QLabel] = None
+    card_state: Optional[QLabel] = None
+
+
+class PortSettingsDialog(QDialog):
+    def __init__(self, main_window, runtime: PortRuntime):
+        super().__init__(main_window)
+        self.main_window = main_window
+        self.runtime = runtime
+        self.model = runtime.model
+
+        self.setWindowTitle(
+            f"N64 Port {runtime.port_id + 1} Settings"
+        )
+        self.resize(650, 720)
+
+        layout = QVBoxLayout(self)
+
+        self.support_label = QLabel()
+        self.support_label.setWordWrap(True)
+        layout.addWidget(self.support_label)
+
+        device_row = QHBoxLayout()
+        device_row.addWidget(QLabel("Assigned input device:"))
+        self.device_box = QComboBox()
+        self.device_box.currentIndexChanged.connect(
+            self._device_changed
+        )
+        device_row.addWidget(self.device_box, 1)
+
+        self.rescan_button = QPushButton("Rescan devices")
+        self.rescan_button.clicked.connect(
+            self.main_window.rescan_devices
+        )
+        device_row.addWidget(self.rescan_button)
+        layout.addLayout(device_row)
+
+        option_row = QHBoxLayout()
+
+        self.enabled_checkbox = QCheckBox(
+            "Enable this N64 controller port"
+        )
+        self.enabled_checkbox.setChecked(self.model.enabled)
+        self.enabled_checkbox.toggled.connect(
+            self._enabled_changed
+        )
+        option_row.addWidget(self.enabled_checkbox)
+
+        option_row.addWidget(QLabel("Accessory:"))
+        self.accessory_box = QComboBox()
+        self.accessory_box.addItem(
+            "None (Controller Pak/Rumble deferred)",
+            ACC_NONE,
+        )
+        self.accessory_box.setEnabled(False)
+        option_row.addWidget(self.accessory_box)
+        option_row.addStretch()
+        layout.addLayout(option_row)
+
+        self.table = QTableWidget(len(ALL_TARGETS), 3)
+        self.table.setHorizontalHeaderLabels(
+            ["N64 control", "Bound source", ""]
+        )
+        self.table.horizontalHeader().setSectionResizeMode(
+            0,
+            QHeaderView.ResizeToContents,
+        )
+        self.table.horizontalHeader().setSectionResizeMode(
+            1,
+            QHeaderView.Stretch,
+        )
+        self.table.verticalHeader().setVisible(False)
+
+        for row, target in enumerate(ALL_TARGETS):
+            target_item = QTableWidgetItem(target)
+            target_item.setFlags(Qt.ItemIsEnabled)
+            self.table.setItem(row, 0, target_item)
+
+            binding_item = QTableWidgetItem(
+                self.model.bindings.get(target, "")
+            )
+            binding_item.setFlags(Qt.ItemIsEnabled)
+            self.table.setItem(row, 1, binding_item)
+
+            bind_button = QPushButton("Bind")
+            bind_button.clicked.connect(
+                lambda _checked=False, name=target:
+                self.main_window.start_bind(
+                    self.runtime.port_id,
+                    name,
+                )
+            )
+            self.table.setCellWidget(row, 2, bind_button)
+
+        layout.addWidget(self.table)
+
+        profile_row = QHBoxLayout()
+
+        save_button = QPushButton("Save Port Profile")
+        save_button.clicked.connect(self.save_profile)
+        profile_row.addWidget(save_button)
+
+        load_button = QPushButton("Load Port Profile")
+        load_button.clicked.connect(self.load_profile)
+        profile_row.addWidget(load_button)
+
+        clear_button = QPushButton("Clear Mappings")
+        clear_button.clicked.connect(self.clear_mappings)
+        profile_row.addWidget(clear_button)
+
+        profile_row.addStretch()
+        layout.addLayout(profile_row)
+
+        self.live_state_label = QLabel(
+            "Live N64 state: 00 00 00 00"
+        )
+        self.bind_status_label = QLabel("Binding: idle")
+        self.bind_status_label.setWordWrap(True)
+
+        layout.addWidget(self.live_state_label)
+        layout.addWidget(self.bind_status_label)
+
+        self.refresh_devices()
+        self.set_supported(runtime.supported)
+
+    def set_supported(self, supported: bool):
+        self.runtime.supported = supported
+
+        if supported:
+            self.support_label.setText(
+                "This port is supported by the connected firmware."
+            )
+        else:
+            self.support_label.setText(
+                "This port is visible for the future four-port firmware, "
+                "but the currently connected firmware does not expose it."
+            )
+
+        self.enabled_checkbox.setEnabled(supported)
+        self.device_box.setEnabled(supported)
+        self.table.setEnabled(supported)
+        self.rescan_button.setEnabled(supported)
+
+    def refresh_devices(self):
+        selected = self.model.device_id
+        self.device_box.blockSignals(True)
+        self.device_box.clear()
+
+        selected_index = -1
+
+        for index, device in enumerate(
+            self.main_window.device_manager.devices()
+        ):
+            label = f"{device.name} [{device.kind}]"
+            self.device_box.addItem(label, device.device_id)
+
+            if device.device_id == selected:
+                selected_index = index
+
+        if selected_index < 0:
+            self.device_box.addItem(
+                "Previously selected device is unavailable",
+                selected,
+            )
+            selected_index = self.device_box.count() - 1
+
+        self.device_box.setCurrentIndex(selected_index)
+        self.device_box.blockSignals(False)
+
+    def refresh_binding_table(self):
+        for row, target in enumerate(ALL_TARGETS):
+            self.table.item(row, 1).setText(
+                self.model.bindings.get(target, "")
+            )
+
+    def _device_changed(self, index):
+        device_id = self.device_box.itemData(index)
+        if device_id:
+            self.model.device_id = str(device_id)
+            self.main_window.update_port_cards()
+
+    def _enabled_changed(self, enabled):
+        self.model.enabled = bool(enabled)
+        self.main_window.update_port_cards()
+
+    def set_live_state(self, state):
+        buttons0, buttons1, stick_x, stick_y = state
+        self.live_state_label.setText(
+            "Live N64 state: "
+            f"{buttons0:02X} {buttons1:02X} "
+            f"{stick_x & 0xFF:02X} {stick_y & 0xFF:02X} "
+            f"(x={stick_x:+d}, y={stick_y:+d})"
+        )
+
+    def show_binding(self, target):
+        self.bind_status_label.setText(
+            f"Binding {target}: activate a control on "
+            f"{self.main_window.device_manager.device_name(self.model.device_id)}"
+        )
+
+    def clear_binding_status(self, message="Binding: idle"):
+        self.bind_status_label.setText(message)
+
+    def save_profile(self):
+        suggested = (
+            f"profiles/port_{self.runtime.port_id + 1}.json"
+        )
+        path, _filter = QFileDialog.getSaveFileName(
+            self,
+            "Save port profile",
+            suggested,
+            "JSON profiles (*.json)",
+        )
+        if path:
+            self.model.save(path)
+            self.clear_binding_status(f"Saved {path}")
+
+    def load_profile(self):
+        path, _filter = QFileDialog.getOpenFileName(
+            self,
+            "Load port profile",
+            "profiles/",
+            "JSON profiles (*.json)",
+        )
+        if not path:
+            return
+
+        self.model.load(path)
+        self.enabled_checkbox.setChecked(self.model.enabled)
+        self.refresh_devices()
+        self.refresh_binding_table()
+        self.clear_binding_status(f"Loaded {path}")
+        self.main_window.update_port_cards()
+
+    def clear_mappings(self):
+        self.model.bindings.clear()
+        self.refresh_binding_table()
+        self.clear_binding_status("All mappings cleared")
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("N64 Bridge - Input Mapper v1.1 (ChipVista)")
-        self.resize(620, 640)
-        self.setFocusPolicy(Qt.StrongFocus)      # main window owns the keyboard
 
-        self.model = MappingModel()
-        self.poller = InputPoller()
-        self.link = None
+        self.setWindowTitle(
+            "N64 USB Controller Bridge - RC1"
+        )
+        self.resize(900, 660)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+        self.device_manager = DeviceManager()
+        self.link: Optional[N64Link] = None
         self.held_keys = set()
-        self.bind_target = None
-        self.prev_snap = self.poller.snapshot()
 
-        root = QWidget(); self.setCentralWidget(root)
-        v = QVBoxLayout(root)
+        # Prevent Space from activating a focused Qt button/checkbox/combo.
+        # The same physical key still reaches Raw Input, and combined-keyboard
+        # mode is forwarded into held_keys by eventFilter below.
+        QApplication.instance().installEventFilter(self)
 
-        # --- row 1: serial connection ---
-        row1 = QHBoxLayout()
-        self.port_box = QComboBox()
-        self.port_box.setFocusPolicy(Qt.NoFocus)     # Space must not open dropdown
-        self.refresh_ports()
-        btn_refresh = QPushButton("Rescan ports")
-        btn_refresh.setFocusPolicy(Qt.NoFocus)
-        btn_refresh.clicked.connect(self.refresh_ports)
-        self.btn_connect = QPushButton("Connect")
-        self.btn_connect.setFocusPolicy(Qt.NoFocus)
-        self.btn_connect.clicked.connect(self.toggle_connect)
-        row1.addWidget(QLabel("Pico port:")); row1.addWidget(self.port_box)
-        row1.addWidget(btn_refresh); row1.addWidget(self.btn_connect); row1.addStretch()
-        v.addLayout(row1)
+        self.binding_port: Optional[int] = None
+        self.binding_target: Optional[str] = None
 
-        # --- row 2: devices ---
-        row2 = QHBoxLayout()
-        self.dev_label = QLabel(); self.update_dev_label()
-        btn_rescan = QPushButton("Rescan gamepads")
-        btn_rescan.setFocusPolicy(Qt.NoFocus)
-        btn_rescan.clicked.connect(self.rescan_devices)
-        row2.addWidget(self.dev_label); row2.addStretch(); row2.addWidget(btn_rescan)
-        v.addLayout(row2)
+        self.ports = [
+            PortRuntime(
+                port_id=port_id,
+                model=MappingModel(
+                    port_id=port_id,
+                    enabled=(port_id == 0),
+                ),
+            )
+            for port_id in range(4)
+        ]
 
-        # --- binding table ---
-        self.table = QTableWidget(len(ALL_TARGETS), 3)
-        self.table.setFocusPolicy(Qt.NoFocus)        # clicking table must not steal keys
-        self.table.setHorizontalHeaderLabels(["N64 control", "Bound to", ""])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.table.verticalHeader().setVisible(False)
-        for r, name in enumerate(ALL_TARGETS):
-            item = QTableWidgetItem(name); item.setFlags(Qt.ItemIsEnabled)
-            self.table.setItem(r, 0, item)
-            bound = QTableWidgetItem(""); bound.setFlags(Qt.ItemIsEnabled)
-            self.table.setItem(r, 1, bound)
-            btn = QPushButton("Bind")
-            btn.setFocusPolicy(Qt.NoFocus)
-            btn.clicked.connect(lambda _, n=name: self.start_bind(n))
-            self.table.setCellWidget(r, 2, btn)
-        v.addWidget(self.table)
+        self.previous_snapshot = (
+            self.device_manager.snapshot(self.held_keys)
+        )
 
-        # --- profile + status ---
-        row3 = QHBoxLayout()
-        b_save = QPushButton("Save profile"); b_save.setFocusPolicy(Qt.NoFocus)
-        b_save.clicked.connect(self.save_profile)
-        b_load = QPushButton("Load profile"); b_load.setFocusPolicy(Qt.NoFocus)
-        b_load.clicked.connect(self.load_profile)
-        b_clear = QPushButton("Clear all"); b_clear.setFocusPolicy(Qt.NoFocus)
-        b_clear.clicked.connect(self.clear_all)
-        row3.addWidget(b_save); row3.addWidget(b_load); row3.addWidget(b_clear); row3.addStretch()
-        v.addLayout(row3)
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
 
-        self.state_label = QLabel("GUI state: -- -- -- --")
-        self.pico_state_label = QLabel("Pico state: no change received")
-        self.pico_health_label = QLabel("Pico link: not connected")
+        connection_row = QHBoxLayout()
 
-        v.addWidget(self.state_label)
-        v.addWidget(self.pico_state_label)
-        v.addWidget(self.pico_health_label)
+        connection_row.addWidget(QLabel("Bridge COM port:"))
 
-        self.statusBar().showMessage("Ready. Bind controls, connect the Pico, press inputs.")
+        self.com_port_box = QComboBox()
+        self.refresh_serial_ports()
+        connection_row.addWidget(self.com_port_box)
 
-        self.timer = QTimer(self); self.timer.timeout.connect(self.tick)
-        self.timer.start(16)            # ~60 Hz
-        QTimer.singleShot(0, lambda: self.setFocus(Qt.OtherFocusReason))
+        rescan_ports_button = QPushButton("Rescan COM ports")
+        rescan_ports_button.clicked.connect(
+            self.refresh_serial_ports
+        )
+        connection_row.addWidget(rescan_ports_button)
 
-    # ---------- THE FIX: never let keys stick when focus is lost ----------
+        self.connect_button = QPushButton("Connect")
+        self.connect_button.clicked.connect(
+            self.toggle_connection
+        )
+        connection_row.addWidget(self.connect_button)
+
+        connection_row.addStretch()
+        layout.addLayout(connection_row)
+
+        self.link_label = QLabel(
+            "Pico link: not connected"
+        )
+        self.firmware_label = QLabel(
+            "Firmware: unknown | ports: unknown | capabilities: unknown"
+        )
+        self.device_backend_label = QLabel()
+
+        layout.addWidget(self.link_label)
+        layout.addWidget(self.firmware_label)
+        layout.addWidget(self.device_backend_label)
+
+        rescan_devices_button = QPushButton(
+            "Rescan keyboards and gamepads"
+        )
+        rescan_devices_button.clicked.connect(
+            self.rescan_devices
+        )
+        layout.addWidget(rescan_devices_button)
+
+        port_grid = QGridLayout()
+
+        for port_id, runtime in enumerate(self.ports):
+            card = QGroupBox(f"N64 Port {port_id + 1}")
+            card_layout = QVBoxLayout(card)
+
+            runtime.card_status = QLabel(
+                "Firmware support: waiting for HELLO"
+            )
+            runtime.card_device = QLabel(
+                "Device: Combined keyboard (GUI focus)"
+            )
+            runtime.card_state = QLabel(
+                "State: 00 00 00 00"
+            )
+
+            open_button = QPushButton("Open Port Settings")
+            open_button.clicked.connect(
+                lambda _checked=False, pid=port_id:
+                self.open_port_settings(pid)
+            )
+
+            card_layout.addWidget(runtime.card_status)
+            card_layout.addWidget(runtime.card_device)
+            card_layout.addWidget(runtime.card_state)
+            card_layout.addWidget(open_button)
+
+            port_grid.addWidget(
+                card,
+                port_id // 2,
+                port_id % 2,
+            )
+
+        layout.addLayout(port_grid)
+
+        self.statusBar().showMessage(
+            "Connect the Bridge Pico. A binary HELLO handshake "
+            "will determine available ports."
+        )
+
+        self.tick_timer = QTimer(self)
+        self.tick_timer.timeout.connect(self.tick)
+        self.tick_timer.start(16)
+
+        self.apply_port_support(0)
+        self.update_device_backend_label()
+        self.update_port_cards()
+
+        QTimer.singleShot(
+            0,
+            lambda: self.setFocus(Qt.OtherFocusReason),
+        )
+
+    def eventFilter(self, watched, event):
+        """Keep gameplay Space from clicking whichever GUI control has focus."""
+        if (
+            event.type() in (QEvent.KeyPress, QEvent.KeyRelease)
+            and event.key() == Qt.Key_Space
+            and isinstance(watched, (QAbstractButton, QComboBox))
+        ):
+            if event.type() == QEvent.KeyPress:
+                if not event.isAutoRepeat():
+                    if self.binding_port is not None:
+                        runtime = self.ports[self.binding_port]
+                        if runtime.model.device_id == "combined-keyboard":
+                            self.assign_binding(f"kb:{event.key()}")
+                    self.held_keys.add(event.key())
+            elif not event.isAutoRepeat():
+                self.held_keys.discard(event.key())
+
+            event.accept()
+            return True
+
+        return super().eventFilter(watched, event)
+
     def changeEvent(self, event):
-        if event.type() == QEvent.ActivationChange and not self.isActiveWindow():
+        if (
+            event.type() == QEvent.ActivationChange
+            and not self.isActiveWindow()
+        ):
             self.held_keys.clear()
         super().changeEvent(event)
 
     def closeEvent(self, event):
-        self._disconnect_pico(notify_pico=True)
+        self.disconnect_bridge(notify_pico=True)
+        self.device_manager.close()
         event.accept()
 
-    # ---------- serial ----------
-    def refresh_ports(self):
-        self.port_box.clear()
-        for p in list_ports.comports():
-            self.port_box.addItem(p.device)
+    def refresh_serial_ports(self):
+        previous = self.com_port_box.currentText()
+        self.com_port_box.clear()
 
-    def _disconnect_pico(self, notify_pico=True):
-        """Safely mark Port 0 disconnected, then close the serial link."""
+        ports = [port.device for port in list_ports.comports()]
+        self.com_port_box.addItems(ports)
+
+        if previous in ports:
+            self.com_port_box.setCurrentText(previous)
+
+    def update_device_backend_label(self):
+        if self.device_manager.raw_keyboard_available:
+            count = len(
+                self.device_manager.raw_keyboards.devices()
+            )
+            self.device_backend_label.setText(
+                f"Physical-keyboard Raw Input: ready "
+                f"({count} keyboard device(s))"
+            )
+        else:
+            error = (
+                self.device_manager.raw_keyboard_error
+                or "not available"
+            )
+            self.device_backend_label.setText(
+                f"Physical-keyboard Raw Input: {error}"
+            )
+
+    def rescan_devices(self):
+        self.device_manager.rescan()
+        self.previous_snapshot = (
+            self.device_manager.snapshot(self.held_keys)
+        )
+
+        for runtime in self.ports:
+            if runtime.settings_dialog:
+                runtime.settings_dialog.refresh_devices()
+
+        self.update_device_backend_label()
+        self.update_port_cards()
+        self.statusBar().showMessage("Input devices rescanned")
+
+    def apply_port_support(self, port_count):
+        for runtime in self.ports:
+            supported = runtime.port_id < port_count
+            runtime.supported = supported
+
+            if runtime.settings_dialog:
+                runtime.settings_dialog.set_supported(supported)
+
+        self.update_port_cards()
+
+    def update_port_cards(self):
+        for runtime in self.ports:
+            if runtime.card_status:
+                if runtime.supported:
+                    enabled = (
+                        "enabled"
+                        if runtime.model.enabled
+                        else "disabled by user"
+                    )
+                    runtime.card_status.setText(
+                        f"Firmware support: available ({enabled})"
+                    )
+                else:
+                    runtime.card_status.setText(
+                        "Firmware support: unavailable in current build"
+                    )
+
+            if runtime.card_device:
+                runtime.card_device.setText(
+                    "Device: "
+                    + self.device_manager.device_name(
+                        runtime.model.device_id
+                    )
+                )
+
+            if runtime.card_state:
+                b0, b1, x, y = runtime.last_state
+                runtime.card_state.setText(
+                    f"State: {b0:02X} {b1:02X} "
+                    f"{x & 0xFF:02X} {y & 0xFF:02X}"
+                )
+
+    def open_port_settings(self, port_id):
+        runtime = self.ports[port_id]
+
+        if runtime.settings_dialog is None:
+            runtime.settings_dialog = PortSettingsDialog(
+                self,
+                runtime,
+            )
+
+        runtime.settings_dialog.refresh_devices()
+        runtime.settings_dialog.refresh_binding_table()
+        runtime.settings_dialog.set_supported(runtime.supported)
+        runtime.settings_dialog.show()
+        runtime.settings_dialog.raise_()
+        runtime.settings_dialog.activateWindow()
+
+    def start_bind(self, port_id, target):
+        runtime = self.ports[port_id]
+
+        if not runtime.supported:
+            self.statusBar().showMessage(
+                f"Port {port_id + 1} is not supported "
+                "by the connected firmware."
+            )
+            return
+
+        self.binding_port = port_id
+        self.binding_target = target
+        self.previous_snapshot = (
+            self.device_manager.snapshot(self.held_keys)
+        )
+
+        if runtime.settings_dialog:
+            runtime.settings_dialog.show_binding(target)
+
+        if runtime.model.device_id == "combined-keyboard":
+            self.setFocus(Qt.OtherFocusReason)
+
+        self.statusBar().showMessage(
+            f"Binding Port {port_id + 1} {target}"
+        )
+
+    def cancel_binding(self, message="Binding cancelled"):
+        if self.binding_port is not None:
+            dialog = self.ports[
+                self.binding_port
+            ].settings_dialog
+            if dialog:
+                dialog.clear_binding_status(message)
+
+        self.binding_port = None
+        self.binding_target = None
+        self.statusBar().showMessage(message)
+
+    def assign_binding(self, source):
+        if (
+            self.binding_port is None
+            or self.binding_target is None
+        ):
+            return
+
+        runtime = self.ports[self.binding_port]
+        runtime.model.bindings[self.binding_target] = source
+
+        if runtime.settings_dialog:
+            runtime.settings_dialog.refresh_binding_table()
+            runtime.settings_dialog.clear_binding_status(
+                f"Bound {self.binding_target} <- {source}"
+            )
+
+        self.statusBar().showMessage(
+            f"Port {self.binding_port + 1}: "
+            f"{self.binding_target} <- {source}"
+        )
+        self.binding_port = None
+        self.binding_target = None
+
+    def keyPressEvent(self, event):
+        if event.isAutoRepeat():
+            return
+
+        if event.key() == Qt.Key_Escape and self.binding_target:
+            self.cancel_binding()
+            return
+
+        if self.binding_port is not None:
+            runtime = self.ports[self.binding_port]
+            if runtime.model.device_id == "combined-keyboard":
+                self.assign_binding(f"kb:{event.key()}")
+                return
+
+        self.held_keys.add(event.key())
+
+    def keyReleaseEvent(self, event):
+        if not event.isAutoRepeat():
+            self.held_keys.discard(event.key())
+
+    def toggle_connection(self):
+        if self.link:
+            self.disconnect_bridge(notify_pico=True)
+            return
+
+        port = self.com_port_box.currentText()
+        if not port:
+            self.statusBar().showMessage(
+                "No COM port selected"
+            )
+            return
+
+        self.connect_button.setEnabled(False)
+        self.link_label.setText(
+            f"Pico link: opening {port} and waiting for HELLO..."
+        )
+        QApplication.processEvents()
+
+        try:
+            link = N64Link(port)
+            self.link = link
+
+            hello = link.hello_info
+            self.connect_button.setText("Disconnect")
+            self.link_label.setText(
+                f"Pico link: connected on {port}"
+            )
+            self.firmware_label.setText(
+                f"Firmware: {hello.firmware_major}."
+                f"{hello.firmware_minor} | "
+                f"ports: {hello.port_count} | "
+                f"capabilities: 0x{hello.capabilities:08X}"
+            )
+            self.apply_port_support(hello.port_count)
+            self.statusBar().showMessage(
+                "Binary HELLO handshake passed"
+            )
+
+        except Exception as error:
+            self.link = None
+            self.apply_port_support(0)
+            self.link_label.setText(
+                f"Pico link: connection failed - {error}"
+            )
+            self.statusBar().showMessage(
+                f"Connection failed: {error}"
+            )
+
+        finally:
+            self.connect_button.setEnabled(True)
+
+    def disconnect_bridge(self, notify_pico=True):
         link = self.link
-
-        # Prevent the 60 Hz tick from sending another connected=True packet.
         self.link = None
         self.held_keys.clear()
+        self.cancel_binding("Binding idle")
 
         if link:
             try:
-                if notify_pico and link.ser.is_open:
-                    # Send more than once because an old partial serial frame may
-                    # cause the first complete packet to be used only for resync.
-                    for _ in range(3):
-                        link.send_input_state(
-                            port=0,
-                            connected=False,
-                            buttons1=0,
-                            buttons2=0,
-                            stick_x=0,
-                            stick_y=0,
-                        )
-                        link.ser.flush()
+                if notify_pico and getattr(
+                    link.ser,
+                    "is_open",
+                    False,
+                ):
+                    supported_ports = min(
+                        link.port_count,
+                        len(self.ports),
+                    )
+
+                    for _repeat in range(3):
+                        for port_id in range(supported_ports):
+                            link.send_input_state(
+                                port_id,
+                                False,
+                                0,
+                                0,
+                                0,
+                                0,
+                                ACC_NONE,
+                            )
+                        try:
+                            link.ser.flush()
+                        except Exception:
+                            pass
                         time.sleep(0.03)
 
-                    # Give USB CDC enough time to deliver the final frame.
                     time.sleep(0.05)
 
             except Exception:
-                # Cable removal or an already-broken link must not block closing.
                 pass
 
             finally:
+                link.close()
+
+        self.connect_button.setText("Connect")
+        self.link_label.setText(
+            "Pico link: not connected"
+        )
+        self.firmware_label.setText(
+            "Firmware: unknown | ports: unknown | "
+            "capabilities: unknown"
+        )
+        self.apply_port_support(0)
+
+    def _process_link_events(self):
+        if not self.link:
+            return
+
+        for packet in self.link.drain_events():
+            if packet.msg_type == MSG_ERROR:
                 try:
-                    link.ser.close()
+                    error = parse_error(packet)
+                    self.statusBar().showMessage(
+                        f"Pico protocol error: {error}"
+                    )
                 except Exception:
-                    pass
+                    self.statusBar().showMessage(
+                        "Malformed ERROR packet from Pico"
+                    )
 
-        self.btn_connect.setText("Connect")
-        self.pico_state_label.setText("Pico state: disconnected")
-        self.pico_health_label.setText("Pico link: not connected")
-
-
-    def toggle_connect(self):
-        if self.link:
-            self._disconnect_pico(notify_pico=True)
+    def _update_link_health(self):
+        if not self.link:
             return
-        port = self.port_box.currentText()
-        if not port:
-            self.statusBar().showMessage("No COM port selected."); return
-        try:
-            self.link = N64Link(port)
-            self.btn_connect.setText("Disconnect")
-            self.pico_health_label.setText(f"Pico link: connected on {port}")
-        except Exception as e:
-            self.statusBar().showMessage(f"Open failed: {e}")
 
-    # ---------- devices ----------
-    def update_dev_label(self):
-        names = self.poller.device_names()
-        txt = ", ".join(f"[{i}] {n}" for i, n in names.items()) or "no gamepads detected"
-        self.dev_label.setText("Gamepads: " + txt)
+        status = self.link.status_snapshot()
 
-    def rescan_devices(self):
-        self.poller.rescan(); self.update_dev_label()
-        self.prev_snap = self.poller.snapshot()
+        if status["healthy"]:
+            port_bits = ", ".join(
+                f"P{index + 1}=0x{value:02X}"
+                for index, value in enumerate(
+                    status["port_status"]
+                )
+            )
+            self.link_label.setText(
+                f"Pico link: healthy | {port_bits}"
+            )
+        else:
+            detail = (
+                status["reader_error"]
+                or "heartbeat response missing"
+            )
+            self.link_label.setText(
+                f"Pico link: unhealthy - {detail}"
+            )
 
-    # ---------- binding ----------
-    def start_bind(self, name):
-        self.bind_target = name
-        self.setFocus(Qt.OtherFocusReason)        # so Space is captured as input
-        self.statusBar().showMessage(
-            f"Binding '{name}': press a key, button, stick, or D-pad... (Esc cancels)")
-
-    def assign(self, source):
-        self.model.bindings[self.bind_target] = source
-        row = ALL_TARGETS.index(self.bind_target)
-        self.table.item(row, 1).setText(source)
-        self.statusBar().showMessage(f"Bound {self.bind_target} <- {source}")
-        self.bind_target = None
-
-    def clear_all(self):
-        self.model.bindings = {}
-        for r in range(len(ALL_TARGETS)):
-            self.table.item(r, 1).setText("")
-
-    # ---------- profiles ----------
-    def save_profile(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Save profile", "profiles/", "*.json")
-        if path:
-            self.model.save(path); self.statusBar().showMessage(f"Saved {path}")
-
-    def load_profile(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Load profile", "profiles/", "*.json")
-        if not path:
-            return
-        self.model.load(path)
-        for r, name in enumerate(ALL_TARGETS):
-            self.table.item(r, 1).setText(self.model.bindings.get(name, ""))
-        self.statusBar().showMessage(f"Loaded {path}")
-
-    # ---------- keyboard (Qt owns the keys) ----------
-    def keyPressEvent(self, ev):
-        if ev.isAutoRepeat():
-            return
-        if self.bind_target:
-            if ev.key() == Qt.Key_Escape:
-                self.bind_target = None
-                self.statusBar().showMessage("Bind cancelled.")
-            else:
-                self.assign(f"kb:{ev.key()}")
-            return
-        self.held_keys.add(ev.key())
-
-    def keyReleaseEvent(self, ev):
-        if not ev.isAutoRepeat():
-            self.held_keys.discard(ev.key())
-
-    # ---------- the 60 Hz heart ----------
     def tick(self):
-        snap = self.poller.snapshot()
-        snap["keys"] = self.held_keys
+        snapshot = self.device_manager.snapshot(
+            self.held_keys
+        )
 
-        if self.bind_target:
-            src = detect_new_input(self.prev_snap, snap)
-            if src:
-                if self.bind_target in ANALOG_STICK and (":+" in src or ":-" in src):
-                    src = src.rsplit(":", 1)[0]   # analog target keeps bare axis
-                self.assign(src)
-        self.prev_snap = snap
+        if (
+            self.binding_port is not None
+            and self.binding_target is not None
+        ):
+            runtime = self.ports[self.binding_port]
+            source = detect_new_input(
+                self.previous_snapshot,
+                snapshot,
+                runtime.model.device_id,
+            )
 
-        b1, b2, x, y = self.model.build_state(snap)
-        self.state_label.setText(
-            f"state: {b1:02X} {b2:02X} {x & 0xFF:02X} {y & 0xFF:02X}   "
-            f"(x={x:+d} y={y:+d})")
+            if source:
+                if (
+                    self.binding_target in ANALOG_STICK
+                    and (":+" in source or ":-" in source)
+                ):
+                    source = source.rsplit(":", 1)[0]
 
-        if self.link:
-            try:
-                self.link.send_state(0, b1, b2, x, y)
-                dbg = self.link.read_debug()
-                if dbg:
-                    for line in dbg.strip().splitlines():
-                        line = line.strip()
+                self.assign_binding(source)
 
-                        if line.startswith("CHG "):
-                            # Keep the latest changed controller state visible.
-                            self.pico_state_label.setText("Pico state: " + line[4:])
+        self.previous_snapshot = snapshot
 
-                        elif line.startswith("hb "):
-                            # Update link counters separately without hiding the state.
-                            self.pico_health_label.setText("Pico link: " + line[3:])
-            except Exception as e:
-                self._disconnect_pico(notify_pico=False)
-                self.pico_health_label.setText(f"Pico link: ERROR {e}")
+        for runtime in self.ports:
+            state = runtime.model.build_state(snapshot)
+            runtime.last_state = state
+
+            if runtime.settings_dialog:
+                runtime.settings_dialog.set_live_state(state)
+
+            if (
+                self.link
+                and runtime.supported
+            ):
+                buttons0, buttons1, stick_x, stick_y = state
+                try:
+                    self.link.send_input_state(
+                        runtime.port_id,
+                        runtime.model.enabled,
+                        buttons0,
+                        buttons1,
+                        stick_x,
+                        stick_y,
+                        runtime.model.accessory_mode,
+                    )
+                except (ProtocolError, OSError, ValueError) as error:
+                    self.statusBar().showMessage(
+                        f"Port {runtime.port_id + 1} send error: {error}"
+                    )
+                except Exception as error:
+                    self.link_label.setText(
+                        f"Pico link: ERROR {error}"
+                    )
+                    self.disconnect_bridge(
+                        notify_pico=False
+                    )
+                    break
+
+        self._process_link_events()
+        self._update_link_health()
+        self.update_port_cards()
 
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    w = MainWindow()
-    w.show()
-    sys.exit(app.exec())
+    application = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    sys.exit(application.exec())

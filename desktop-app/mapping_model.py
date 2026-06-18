@@ -1,140 +1,265 @@
 """
-mapping_model.py - the mapping brain. No GUI code in here on purpose:
-this module is unit-testable and survives any future GUI rewrite.
+Per-port N64 mapping model.
 
-A binding maps a SOURCE (something on a real device) to a TARGET (an N64 control).
+Binding source formats:
+  kb:<qt_keycode>
+      Combined Qt keyboard; GUI must have focus.
 
-Source strings:
-  "kb:<qt_keycode>"            keyboard key (Qt key code, captured by the GUI)
-  "joy<d>:btn<n>"              joystick d, button n
-  "joy<d>:axis<n>:+"           joystick d, axis n pushed positive  (digital use)
-  "joy<d>:axis<n>:-"           joystick d, axis n pushed negative  (digital use)
-  "joy<d>:axis<n>"             joystick d, axis n, full analog     (stick axes)
-  "joy<d>:hat<n>:up|down|left|right"   D-pad direction
+  rawkbd:<device_id>:key<vkey>
+      One physical Windows keyboard captured through Raw Input.
 
-Targets (the rows of the GUI table):
-  14 buttons: A B Z Start D-Up D-Down D-Left D-Right L R C-Up C-Down C-Left C-Right
-  4 digital stick directions: Stick X+  Stick X-  Stick Y+  Stick Y-
-  2 analog axes:              Stick X axis        Stick Y axis
+  joy<index>:btn<n>
+  joy<index>:axis<n>:+
+  joy<index>:axis<n>:-
+  joy<index>:axis<n>
+  joy<index>:hat<n>:up|down|left|right
+
+Profiles now also store the assigned input device and enabled state. Version-1
+profiles containing only bindings remain loadable.
 """
+
 from pathlib import Path
+import json
 import sys
 
-# Allow scripts inside tests/ or utilities/ to import desktop-app modules.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import json
 
-STICK_MAX = 80          # real-hardware clamp (dev plan A.4.4)
+STICK_MAX = 80
 DEADZONE = 0.08
-DIGITAL_THRESHOLD = 0.5  # analog source treated as "pressed" beyond this
+DIGITAL_THRESHOLD = 0.5
 
 N64_BUTTONS = {
-    "A": (0, 0x80), "B": (0, 0x40), "Z": (0, 0x20), "Start": (0, 0x10),
-    "D-Up": (0, 0x08), "D-Down": (0, 0x04), "D-Left": (0, 0x02), "D-Right": (0, 0x01),
-    "L": (1, 0x20), "R": (1, 0x10),
-    "C-Up": (1, 0x08), "C-Down": (1, 0x04), "C-Left": (1, 0x02), "C-Right": (1, 0x01),
+    "A": (0, 0x80),
+    "B": (0, 0x40),
+    "Z": (0, 0x20),
+    "Start": (0, 0x10),
+    "D-Up": (0, 0x08),
+    "D-Down": (0, 0x04),
+    "D-Left": (0, 0x02),
+    "D-Right": (0, 0x01),
+    "L": (1, 0x20),
+    "R": (1, 0x10),
+    "C-Up": (1, 0x08),
+    "C-Down": (1, 0x04),
+    "C-Left": (1, 0x02),
+    "C-Right": (1, 0x01),
 }
 
 DIGITAL_STICK = {
-    "Stick X+": ("x", +1), "Stick X-": ("x", -1),
-    "Stick Y+": ("y", +1), "Stick Y-": ("y", -1),
+    "Stick X+": ("x", +1),
+    "Stick X-": ("x", -1),
+    "Stick Y+": ("y", +1),
+    "Stick Y-": ("y", -1),
 }
 
-ANALOG_STICK = {"Stick X axis": "x", "Stick Y axis": "y"}
+ANALOG_STICK = {
+    "Stick X axis": "x",
+    "Stick Y axis": "y",
+}
 
-ALL_TARGETS = (list(N64_BUTTONS) + list(DIGITAL_STICK) + list(ANALOG_STICK))
+ALL_TARGETS = (
+    list(N64_BUTTONS)
+    + list(DIGITAL_STICK)
+    + list(ANALOG_STICK)
+)
 
 
 class MappingModel:
-    def __init__(self):
-        self.bindings = {}      # target_name -> source string
+    def __init__(
+        self,
+        *,
+        port_id=0,
+        device_id="combined-keyboard",
+        enabled=True,
+        accessory_mode=0,
+    ):
+        self.port_id = int(port_id)
+        self.device_id = str(device_id)
+        self.enabled = bool(enabled)
+        self.accessory_mode = int(accessory_mode)
+        self.bindings = {}
 
-    # ---------- profile persistence ----------
     def save(self, path):
-        with open(path, "w") as f:
-            json.dump({"version": 1, "bindings": self.bindings}, f, indent=2)
+        with open(path, "w", encoding="utf-8") as file:
+            json.dump(
+                {
+                    "version": 2,
+                    "port_id": self.port_id,
+                    "device_id": self.device_id,
+                    "enabled": self.enabled,
+                    "accessory_mode": self.accessory_mode,
+                    "bindings": self.bindings,
+                },
+                file,
+                indent=2,
+            )
 
     def load(self, path):
-        with open(path) as f:
-            data = json.load(f)
-        self.bindings = data.get("bindings", {})
+        with open(path, encoding="utf-8") as file:
+            data = json.load(file)
 
-    # ---------- source evaluation ----------
+        self.bindings = dict(data.get("bindings", {}))
+
+        if int(data.get("version", 1)) >= 2:
+            self.device_id = str(
+                data.get("device_id", self.device_id)
+            )
+            self.enabled = bool(
+                data.get("enabled", self.enabled)
+            )
+            self.accessory_mode = int(
+                data.get("accessory_mode", self.accessory_mode)
+            )
+
     @staticmethod
-    def _digital(source, snap):
-        """Is this source 'pressed' right now? snap = InputPoller snapshot."""
+    def _digital(source, snapshot):
         try:
             if source.startswith("kb:"):
-                return int(source[3:]) in snap["keys"]
-            dev, rest = source.split(":", 1)
-            d = snap["joy"].get(int(dev[3:]))
-            if d is None:
+                return int(source[3:]) in snapshot.get("keys", set())
+
+            if source.startswith("rawkbd:"):
+                _prefix, device_id, key_token = source.split(":", 2)
+                if not key_token.startswith("key"):
+                    return False
+                virtual_key = int(key_token[3:])
+                return virtual_key in snapshot.get(
+                    "raw_keys", {}
+                ).get(device_id, set())
+
+            device, remainder = source.split(":", 1)
+            if not device.startswith("joy"):
                 return False
-            if rest.startswith("btn"):
-                n = int(rest[3:])
-                return n < len(d["buttons"]) and d["buttons"][n]
-            if rest.startswith("axis"):
-                body = rest[4:]
-                if body.endswith("+"):
-                    n = int(body[:-2]) if ":" in body else int(body[:-1])
-                    return d["axes"][n] > DIGITAL_THRESHOLD
-                if body.endswith("-"):
-                    n = int(body[:-2]) if ":" in body else int(body[:-1])
-                    return d["axes"][n] < -DIGITAL_THRESHOLD
+
+            gamepad = snapshot.get("joy", {}).get(
+                int(device[3:])
+            )
+            if gamepad is None:
                 return False
-            if rest.startswith("hat"):
-                n_str, direction = rest[3:].split(":")
-                hx, hy = d["hats"][int(n_str)]
-                return {"up": hy == 1, "down": hy == -1,
-                        "left": hx == -1, "right": hx == 1}[direction]
-        except (KeyError, IndexError, ValueError):
+
+            if remainder.startswith("btn"):
+                button = int(remainder[3:])
+                return (
+                    button < len(gamepad["buttons"])
+                    and bool(gamepad["buttons"][button])
+                )
+
+            if remainder.startswith("axis"):
+                axis_body = remainder[4:]
+
+                if axis_body.endswith(":+"):
+                    axis = int(axis_body[:-2])
+                    return (
+                        axis < len(gamepad["axes"])
+                        and gamepad["axes"][axis]
+                        > DIGITAL_THRESHOLD
+                    )
+
+                if axis_body.endswith(":-"):
+                    axis = int(axis_body[:-2])
+                    return (
+                        axis < len(gamepad["axes"])
+                        and gamepad["axes"][axis]
+                        < -DIGITAL_THRESHOLD
+                    )
+
+                return False
+
+            if remainder.startswith("hat"):
+                hat_number, direction = remainder[3:].split(":")
+                hat = int(hat_number)
+                if hat >= len(gamepad["hats"]):
+                    return False
+                horizontal, vertical = gamepad["hats"][hat]
+                return {
+                    "up": vertical == 1,
+                    "down": vertical == -1,
+                    "left": horizontal == -1,
+                    "right": horizontal == 1,
+                }[direction]
+
+        except (KeyError, IndexError, TypeError, ValueError):
             return False
+
         return False
 
     @staticmethod
-    def _analog(source, snap):
-        """Axis value -1..1 with deadzone, or 0.0."""
+    def _analog(source, snapshot):
         try:
-            dev, rest = source.split(":", 1)
-            d = snap["joy"].get(int(dev[3:]))
-            if d is None or not rest.startswith("axis"):
+            device, remainder = source.split(":", 1)
+            if not device.startswith("joy"):
                 return 0.0
-            v = d["axes"][int(rest[4:])]
-            return 0.0 if abs(v) < DEADZONE else v
-        except (KeyError, IndexError, ValueError):
+            if not remainder.startswith("axis"):
+                return 0.0
+
+            gamepad = snapshot.get("joy", {}).get(
+                int(device[3:])
+            )
+            if gamepad is None:
+                return 0.0
+
+            axis = int(remainder[4:])
+            if axis >= len(gamepad["axes"]):
+                return 0.0
+
+            value = float(gamepad["axes"][axis])
+            return 0.0 if abs(value) < DEADZONE else value
+
+        except (KeyError, IndexError, TypeError, ValueError):
             return 0.0
 
-    # ---------- the one function the 60 Hz loop calls ----------
-    def build_state(self, snap):
-        """Return (buttons1, buttons2, stick_x, stick_y) for the N64 packet."""
-        b = [0, 0]
-        for name, (idx, mask) in N64_BUTTONS.items():
-            src = self.bindings.get(name)
-            if src and self._digital(src, snap):
-                b[idx] |= mask
+    def build_state(self, snapshot):
+        button_bytes = [0, 0]
 
-        ax = {"x": 0.0, "y": 0.0}
-        for name, axis in ANALOG_STICK.items():
-            src = self.bindings.get(name)
-            if src:
-                v = self._analog(src, snap)
-                if axis == "y":
-                    v = -v   # SDL axes: down = positive; N64: up = positive
-                if abs(v) > abs(ax[axis]):
-                    ax[axis] = v
+        for target, (byte_index, mask) in N64_BUTTONS.items():
+            source = self.bindings.get(target)
+            if source and self._digital(source, snapshot):
+                button_bytes[byte_index] |= mask
 
-        dig = {"x": 0, "y": 0}
-        for name, (axis, sign) in DIGITAL_STICK.items():
-            src = self.bindings.get(name)
-            if src and self._digital(src, snap):
-                dig[axis] += sign
+        analog_axes = {"x": 0.0, "y": 0.0}
 
-        out = {}
-        for axis in ("x", "y"):
-            analog = int(round(ax[axis] * STICK_MAX))
-            digital = dig[axis] * STICK_MAX
-            v = digital if abs(digital) > abs(analog) else analog
-            out[axis] = max(-STICK_MAX, min(STICK_MAX, v))
+        for target, axis_name in ANALOG_STICK.items():
+            source = self.bindings.get(target)
+            if not source:
+                continue
 
-        return b[0], b[1], out["x"], out["y"]
+            value = self._analog(source, snapshot)
+            if axis_name == "y":
+                value = -value
+
+            if abs(value) > abs(analog_axes[axis_name]):
+                analog_axes[axis_name] = value
+
+        digital_axes = {"x": 0, "y": 0}
+
+        for target, (axis_name, sign) in DIGITAL_STICK.items():
+            source = self.bindings.get(target)
+            if source and self._digital(source, snapshot):
+                digital_axes[axis_name] += sign
+
+        output = {}
+
+        for axis_name in ("x", "y"):
+            analog = int(round(
+                analog_axes[axis_name] * STICK_MAX
+            ))
+            digital = (
+                digital_axes[axis_name] * STICK_MAX
+            )
+
+            value = (
+                digital
+                if abs(digital) > abs(analog)
+                else analog
+            )
+            output[axis_name] = max(
+                -STICK_MAX,
+                min(STICK_MAX, value),
+            )
+
+        return (
+            button_bytes[0],
+            button_bytes[1],
+            output["x"],
+            output["y"],
+        )
