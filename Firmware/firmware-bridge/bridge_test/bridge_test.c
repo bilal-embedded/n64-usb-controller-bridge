@@ -1,10 +1,17 @@
-// bridge_test.c - Stage F+ : counter-only Joybus service (no per-poll printf).
+// bridge_test.c - Stage G : single-port, Joybus service on Core 1.
 //
-// Reactive replies unchanged: 0x00/0xFF -> 05 00 02, 0x01 -> latest poll_word.
-// The per-command printf() calls were REMOVED from the timing-critical RX->TX
-// path and replaced with lightweight counters, printed once per second from
-// outside the timing path. This removes the largest source of turnaround
-// jitter before we re-measure. PIO programs and the nop[5] guard are UNCHANGED.
+// CHANGE vs committed baseline: the timing-critical Joybus loop (RX FIFO ->
+// command dispatch -> reply) now runs on Core 1 as a bare poll loop, isolated
+// from USB interrupts. Core 0 keeps the ENTIRE existing desktop path unchanged:
+// USB serial, COBS, CRC, handle_frame(), shared meta_word/poll_word updates,
+// and the once-per-second status print. Core ownership of Joybus is the only
+// variable changed here. Committed pio_sm_init() re-arm is kept (no fast-rearm
+// experiment); both PIO programs are unchanged; no diagnostics added.
+//
+// Shared-state safety: meta_word/poll_word are single 32-bit volatile fields;
+// 32-bit aligned loads/stores are atomic on RP2040, so Core 0 writes and Core 1
+// reads need no lock. Counters are 32-bit volatile, incremented on Core 1 and
+// printed on Core 0 (a snapshot may be one count stale - harmless for status).
 
 // IDENTITY STATUS BYTE (verified against real-hardware references):
 //   05 00 02 = standard controller, NOTHING in the expansion slot  <-- this milestone
@@ -21,10 +28,12 @@
 //   identity status in this milestone (that conversion is Task 2B, pending the
 //   spec owner's confirmation).
 //
-// STAGE C SCOPE:
-//   - PC INPUT_STATE packets update meta_word and poll_word.
-//   - Joybus console commands are received and printed.
-//   - No identity or poll response is transmitted yet.
+// STAGE G SCOPE:
+//   - Core 0 receives and validates desktop INPUT_STATE packets.
+//   - Core 0 prepares the shared meta_word and poll_word state.
+//   - Core 1 runs the dedicated console-command service loop.
+//   - Controller-side identity and poll replies are transmitted reactively.
+//   - This milestone implements and validates one controller port.
 
 
 #include <stdio.h>
@@ -33,6 +42,7 @@
 #include <stdint.h>
 #include "pico/stdlib.h"
 #include "pico/stdio_usb.h"
+#include "pico/multicore.h"
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
 // #include "joybus_tx32.pio.h"
@@ -62,6 +72,16 @@ typedef struct {
 } shared_port_state_t;
 
 static shared_port_state_t shared_state[4];
+
+// PIO handles for the single Joybus port, set up by Core 0 in main() BEFORE
+// Core 1 is launched, then read by the Core 1 service loop. Core 1 never
+// reconfigures these; it only services the FIFOs and re-arms RX after a reply.
+static PIO  g_tx_pio;
+static uint g_tx_sm;
+static PIO  g_rx_pio;
+static uint g_rx_sm;
+static uint g_rx_offset;
+static pio_sm_config g_rx_c;
 
 static uint8_t  rx_buf[300];
 static int      rx_len = 0;
@@ -244,6 +264,62 @@ static bool send_joybus_reply(
     return true;
 }
 
+// ===================== CORE 1: Joybus real-time service =====================
+// Bare, dedicated poll loop. No printf, no USB, no sleep, no allocation.
+// Reads the RX FIFO, dispatches the command, and replies from the already-
+// prepared aligned shared words. Each shared 32-bit field is read ONCE per
+// transaction into a local. Counters (volatile) are incremented here and
+// printed by Core 0. This is the only timing-critical path in the firmware.
+static void core1_joybus_service(void) {
+    while (true) {
+        while (!pio_sm_is_rx_fifo_empty(g_rx_pio, g_rx_sm)) {
+            uint32_t raw = pio_sm_get(g_rx_pio, g_rx_sm);
+            uint8_t cmd = (uint8_t)(raw & 0xFF);
+
+            jb_cmd_total++;
+
+            if (cmd == 0x00 || cmd == 0xFF) {
+                if (cmd == 0x00) jb_cmd_00++; else jb_cmd_ff++;
+
+                uint32_t meta = shared_state[0].meta_word;   // read once
+                bool connected = ((meta >> 24) & 0x01u) != 0;
+
+                if (connected) {
+                    uint32_t identity_word = build_identity_reply_word(meta);
+
+                    bool sent = send_joybus_reply(
+                        g_tx_pio, g_tx_sm, g_rx_pio, g_rx_sm,
+                        g_rx_offset, &g_rx_c, 24, identity_word);
+
+                    if (sent) jb_reply_identity++; else jb_tx_timeout++;
+                } else {
+                    jb_disconnected++;
+                }
+            } else if (cmd == 0x01) {
+                jb_cmd_01++;
+
+                uint32_t meta = shared_state[0].meta_word;   // read once
+                bool connected = ((meta >> 24) & 0x01u) != 0;
+
+                if (connected) {
+                    uint32_t poll_word = shared_state[0].poll_word;  // read once
+
+                    bool sent = send_joybus_reply(
+                        g_tx_pio, g_tx_sm, g_rx_pio, g_rx_sm,
+                        g_rx_offset, &g_rx_c, 32, poll_word);
+
+                    if (sent) jb_reply_poll++; else jb_tx_timeout++;
+                } else {
+                    jb_disconnected++;
+                }
+            } else {
+                jb_unsupported++;
+            }
+        }
+        tight_loop_contents();
+    }
+}
+
 int main() {
     stdio_init_all();
     stdio_set_translate_crlf(&stdio_usb, false);
@@ -298,6 +374,9 @@ int main() {
     pio_sm_clear_fifos(pio, sm);
     pio_sm_set_enabled(pio, sm, true);
 
+    g_tx_pio = pio;
+    g_tx_sm  = sm;
+
 
 
     // Stage C: receive console commands on GPIO15.
@@ -333,7 +412,17 @@ int main() {
     pio_sm_clear_fifos(rx_pio, rx_sm);
     pio_sm_set_enabled(rx_pio, rx_sm, true);
 
+    g_rx_pio    = rx_pio;
+    g_rx_sm     = rx_sm;
+    g_rx_offset = rx_offset;
+    g_rx_c      = rx_c;
+
     printf("Joybus RX ready on GPIO%d\n", DATA_PIN);
+
+    // All shared state and both PIO state machines are now fully initialized.
+    // Hand the timing-critical Joybus service to Core 1 as a bare poll loop.
+    multicore_launch_core1(core1_joybus_service);
+    printf("Core 1 Joybus service launched\n");
 
     absolute_time_t next_status = make_timeout_time_ms(1000);
 
@@ -353,59 +442,9 @@ int main() {
             ch = getchar_timeout_us(0);
         }
 
-        // Timing-critical Joybus service: reply, then count. NO printf here.
-        // Wire behavior is identical to Stage E/F; only the per-command prints
-        // were replaced with counter increments to remove turnaround jitter.
-        while (!pio_sm_is_rx_fifo_empty(rx_pio, rx_sm)) {
-            uint32_t raw = pio_sm_get(rx_pio, rx_sm);
-            uint8_t cmd = (uint8_t)(raw & 0xFF);
-
-            jb_cmd_total++;
-
-            if (cmd == 0x00 || cmd == 0xFF) {
-                if (cmd == 0x00) jb_cmd_00++; else jb_cmd_ff++;
-
-                uint32_t meta = shared_state[0].meta_word;
-                bool connected = ((meta >> 24) & 0x01u) != 0;
-
-                if (connected) {
-                    uint32_t identity_word = build_identity_reply_word(meta);
-
-                    bool sent = send_joybus_reply(
-                        pio, sm, rx_pio, rx_sm, rx_offset, &rx_c,
-                        24, identity_word);
-
-                    if (sent) jb_reply_identity++; else jb_tx_timeout++;
-                } else {
-                    jb_disconnected++;
-                }
-            } else if (cmd == 0x01) {
-                jb_cmd_01++;
-
-                uint32_t meta = shared_state[0].meta_word;
-                bool connected = ((meta >> 24) & 0x01u) != 0;
-
-                if (connected) {
-                    uint32_t poll_word = shared_state[0].poll_word;
-
-                    bool sent = send_joybus_reply(
-                        pio, sm, rx_pio, rx_sm, rx_offset, &rx_c,
-                        32, poll_word);
-
-                    if (sent) jb_reply_poll++; else jb_tx_timeout++;
-                } else {
-                    jb_disconnected++;
-                }
-            } else {
-                jb_unsupported++;
-            }
-        }
-
-        // // Bench TX: push the SAME poll_word the console-reactive path will use.
-        // if (state_updated && !pio_sm_is_tx_fifo_full(pio, sm)) {
-        //     state_updated = false;
-        //     pio_sm_put(pio, sm, shared_state[0].poll_word);   // no byte swap, no rebuild
-        // }
+        // NOTE: the Joybus RX->dispatch->reply service loop now runs on Core 1
+        // (core1_joybus_service). Core 0 here owns ONLY the USB/desktop path
+        // and the once-per-second status print.
 
         if (absolute_time_diff_us(get_absolute_time(), next_status) < 0) {
             next_status = make_timeout_time_ms(1000);

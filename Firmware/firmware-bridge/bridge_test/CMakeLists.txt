@@ -52,6 +52,7 @@ pico_enable_stdio_usb(bridge_test 1)
 target_link_libraries(bridge_test
     pico_stdlib
     hardware_pio
+    pico_multicore
 )
 
 target_include_directories(bridge_test PRIVATE
