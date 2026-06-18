@@ -58,6 +58,7 @@
 #define MIN_HEADER_LEN 12
 #define MSG_INPUT_STATE 0x10
 #define ACC_MAX 2
+#define HOST_STATE_TIMEOUT_US 500000u
 
 // N64 identify constants (cross-checked vs emulators/RE; confirm vs spec)
 #define N64_ID0 0x05
@@ -72,6 +73,10 @@ typedef struct {
 } shared_port_state_t;
 
 static shared_port_state_t shared_state[4];
+
+// Core 0 host-link watchdog state, one entry per future controller port.
+static uint32_t host_last_update_us[4];
+static uint32_t host_watchdog_disconnects[4];
 
 // PIO handles for the single Joybus port, set up by Core 0 in main() BEFORE
 // Core 1 is launched, then read by the Core 1 service loop. Core 1 never
@@ -191,6 +196,9 @@ static void handle_frame(const uint8_t *f, int len) {
         shared_state[port].meta_word      = mw;
         shared_state[port].accessory_mode = accessory;
 
+        // Any valid INPUT_STATE packet proves that the desktop host is alive.
+        host_last_update_us[port] = time_us_32();
+
         // bench-TX trigger + debug, ONLY on an actual change (Task 3 deletes this).
         if (port == 0 && changed) {
             if (connected) {
@@ -206,6 +214,37 @@ static void handle_frame(const uint8_t *f, int len) {
     }
 
     pkt_ok++;   // valid non-INPUT_STATE frame, not serviced here
+}
+
+static void service_host_watchdog(void) {
+    uint32_t now = time_us_32();
+
+    for (uint port = 0; port < 4; port++) {
+        uint32_t meta = shared_state[port].meta_word;
+        bool connected = ((meta >> 24) & 0x01u) != 0;
+
+        if (!connected) {
+            continue;
+        }
+
+        uint32_t elapsed = now - host_last_update_us[port];
+        if (elapsed < HOST_STATE_TIMEOUT_US) {
+            continue;
+        }
+
+        // Safety ordering:
+        // clear the controller state first, then mark it disconnected.
+        // If Core 1 catches the transition, the worst possible reply is neutral.
+        shared_state[port].poll_word = 0;
+        shared_state[port].accessory_mode = 0;
+        shared_state[port].meta_word = meta & 0x00FFFFFFu;
+
+        host_watchdog_disconnects[port]++;
+
+        if (port == 0) {
+            printf("WD p0 host timeout -> disconnected\n");
+        }
+    }
 }
 
 static uint32_t build_identity_reply_word(uint32_t meta_word) {
@@ -324,12 +363,15 @@ int main() {
     stdio_init_all();
     stdio_set_translate_crlf(&stdio_usb, false);
 
-    // Pre-init all ports to a sane "no pak" identity so meta_word is never garbage.
     for (int i = 0; i < 4; i++) {
         shared_state[i].poll_word = 0;
-        shared_state[i].meta_word = ((uint32_t)N64_ID0) | ((uint32_t)N64_ID1 << 8) |
+        shared_state[i].meta_word = ((uint32_t)N64_ID0) |
+                                    ((uint32_t)N64_ID1 << 8) |
                                     ((uint32_t)N64_STATUS_NO_PAK << 16);
         shared_state[i].accessory_mode = 0;
+
+        host_last_update_us[i] = 0;
+        host_watchdog_disconnects[i] = 0;
     }
 
     // PIO pio = pio0;
@@ -442,13 +484,18 @@ int main() {
             ch = getchar_timeout_us(0);
         }
 
+        service_host_watchdog();
+
         // NOTE: the Joybus RX->dispatch->reply service loop now runs on Core 1
         // (core1_joybus_service). Core 0 here owns ONLY the USB/desktop path
         // and the once-per-second status print.
 
         if (absolute_time_diff_us(get_absolute_time(), next_status) < 0) {
             next_status = make_timeout_time_ms(1000);
-            printf("hb ok=%lu bad=%lu\n", pkt_ok, pkt_bad);
+            printf("hb ok=%lu bad=%lu wd0=%lu\n",
+                    (unsigned long)pkt_ok,
+                    (unsigned long)pkt_bad,
+                    (unsigned long)host_watchdog_disconnects[0]);
             printf("jb total=%lu  00=%lu ff=%lu 01=%lu  id_reply=%lu poll_reply=%lu  "
                    "timeout=%lu unsup=%lu disc=%lu\n",
                    (unsigned long)jb_cmd_total,
