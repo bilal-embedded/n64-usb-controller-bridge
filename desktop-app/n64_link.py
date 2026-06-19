@@ -62,6 +62,7 @@ ERROR_NAMES = {
     6: "invalid payload",
     7: "unsupported message type",
     8: "unsupported feature",
+    9: "invalid header length",
 }
 
 

@@ -87,6 +87,7 @@ typedef enum {
     ERR_INVALID_PAYLOAD = 6,
     ERR_UNSUPPORTED_MESSAGE = 7,
     ERR_UNSUPPORTED_FEATURE = 8,
+    ERR_INVALID_HEADER = 9,
 } protocol_error_code_t;
 
 // ERROR payload is an RC1 extension because the supplied spec names ERROR but
@@ -415,6 +416,13 @@ static void handle_valid_frame(const uint8_t *frame, uint len) {
 
     if (header_len != MIN_HEADER_LEN) {
         pkt_bad++;
+        send_error(
+            seq,
+            port,
+            msg_type,
+            ERR_INVALID_HEADER,
+            header_len
+        );
         return;
     }
 
@@ -574,9 +582,33 @@ static void process_decoded_frame(const uint8_t *frame, uint len) {
         return;
     }
 
+    // Validate CRC before trusting header metadata enough to send an ERROR.
+    // CRC-invalid noise is still dropped silently because its sequence and
+    // message fields cannot be trusted.
+    uint16_t received_crc =
+        (uint16_t)frame[len - 2u] |
+        ((uint16_t)frame[len - 1u] << 8);
+
+    if (crc16_ccitt(frame, len - 2u) != received_crc) {
+        pkt_bad++;
+        return;
+    }
+
     uint8_t header_len = frame[3];
     if (header_len != MIN_HEADER_LEN) {
+        uint8_t msg_type = frame[4];
+        uint8_t port = frame[7];
+        uint16_t seq =
+            (uint16_t)frame[8] | ((uint16_t)frame[9] << 8);
+
         pkt_bad++;
+        send_error(
+            seq,
+            port,
+            msg_type,
+            ERR_INVALID_HEADER,
+            header_len
+        );
         return;
     }
 
@@ -584,15 +616,6 @@ static void process_decoded_frame(const uint8_t *frame, uint len) {
         (uint16_t)frame[10] | ((uint16_t)frame[11] << 8);
 
     if (len != (uint)header_len + payload_len + 2u) {
-        pkt_bad++;
-        return;
-    }
-
-    uint16_t received_crc =
-        (uint16_t)frame[len - 2u] |
-        ((uint16_t)frame[len - 1u] << 8);
-
-    if (crc16_ccitt(frame, len - 2u) != received_crc) {
         pkt_bad++;
         return;
     }

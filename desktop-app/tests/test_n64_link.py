@@ -126,6 +126,22 @@ def test_parse_error_response():
     assert error.detail == 2
 
 
+def test_parse_invalid_header_error_name():
+    packet = Packet(
+        msg_type=MSG_ERROR,
+        flags=0,
+        console_id=CONSOLE_N64,
+        port=0,
+        seq=0x1234,
+        payload=b"\x09\x10\x0B\x00",
+    )
+
+    error = parse_error(packet)
+    assert error.code == 9
+    assert error.detail == 11
+    assert "invalid header length" in str(error)
+
+
 class SimpleFakeSerial:
     instances = []
 
