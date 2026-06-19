@@ -78,6 +78,12 @@
 #define N64_ID1 0x00u
 #define N64_STATUS_NO_PAK 0x02u
 
+// HEARTBEAT_RESP per-port status bits.
+#define PORT_STATUS_CONNECTED      (1u << 0)
+#define PORT_STATUS_PAK_MOUNTED    (1u << 1)
+#define PORT_STATUS_PAK_DIRTY      (1u << 2)
+#define PORT_STATUS_RUMBLE_ACTIVE  (1u << 3)
+
 typedef enum {
     ERR_UNSUPPORTED_VERSION = 1,
     ERR_INVALID_FLAGS = 2,
@@ -348,8 +354,17 @@ static uint8_t build_port_status(uint port) {
 
     uint32_t meta = shared_state[port].meta_word;
     bool connected = ((meta >> 24) & 1u) != 0u;
+    uint8_t status = 0u;
 
-    return connected ? 0x01u : 0u;
+    if (connected) {
+        status |= PORT_STATUS_CONNECTED;
+    }
+
+    // TODO(Pak/Rumble): OR PORT_STATUS_PAK_MOUNTED,
+    // PORT_STATUS_PAK_DIRTY, and PORT_STATUS_RUMBLE_ACTIVE from the
+    // future Pak/Rumble shared state once those subsystems are implemented.
+    // RC1 intentionally reports those bits as zero.
+    return status;
 }
 
 static void send_heartbeat_response(uint16_t seq) {
