@@ -58,3 +58,62 @@ def test_version_two_profile_round_trip(tmp_path):
     assert restored.device_id == "rawkbd-123"
     assert restored.enabled is True
     assert restored.bindings == model.bindings
+
+
+def test_build_state_ignores_binding_from_unassigned_raw_keyboard():
+    model = MappingModel(device_id="rawkbd-b")
+    model.bindings["A"] = "rawkbd:rawkbd-a:key32"
+
+    snapshot = empty_snapshot()
+    snapshot["raw_keys"] = {
+        "rawkbd-a": {32},
+        "rawkbd-b": set(),
+    }
+
+    assert model.build_state(snapshot) == (0, 0, 0, 0)
+
+
+def test_build_state_ignores_combined_keyboard_when_physical_is_assigned():
+    model = MappingModel(device_id="rawkbd-a")
+    model.bindings["A"] = "kb:32"
+
+    snapshot = empty_snapshot()
+    snapshot["keys"] = {32}
+
+    assert model.build_state(snapshot) == (0, 0, 0, 0)
+
+
+def test_build_state_ignores_binding_from_unassigned_gamepad():
+    model = MappingModel(device_id="joy1")
+    model.bindings["A"] = "joy0:btn0"
+    model.bindings["Stick X axis"] = "joy0:axis0"
+
+    snapshot = empty_snapshot()
+    snapshot["joy"] = {
+        0: {
+            "buttons": [1],
+            "axes": [1.0],
+            "hats": [],
+        },
+        1: {
+            "buttons": [0],
+            "axes": [0.0],
+            "hats": [],
+        },
+    }
+
+    assert model.build_state(snapshot) == (0, 0, 0, 0)
+
+
+def test_change_device_can_clear_existing_bindings():
+    model = MappingModel(device_id="rawkbd-a")
+    model.bindings["A"] = "rawkbd:rawkbd-a:key32"
+
+    changed = model.change_device(
+        "rawkbd-b",
+        clear_bindings=True,
+    )
+
+    assert changed is True
+    assert model.device_id == "rawkbd-b"
+    assert model.bindings == {}

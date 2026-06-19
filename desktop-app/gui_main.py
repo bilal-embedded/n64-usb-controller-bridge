@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -243,9 +244,53 @@ class PortSettingsDialog(QDialog):
 
     def _device_changed(self, index):
         device_id = self.device_box.itemData(index)
-        if device_id:
-            self.model.device_id = str(device_id)
-            self.main_window.update_port_cards()
+        if not device_id:
+            return
+
+        new_device_id = str(device_id)
+        old_device_id = self.model.device_id
+
+        if new_device_id == old_device_id:
+            return
+
+        if self.model.bindings:
+            answer = QMessageBox.question(
+                self,
+                "Change input device?",
+                "Changing the assigned input device will clear all "
+                "current mappings for this N64 port. Continue?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+
+            if answer != QMessageBox.Yes:
+                old_index = self.device_box.findData(old_device_id)
+                if old_index >= 0:
+                    self.device_box.blockSignals(True)
+                    self.device_box.setCurrentIndex(old_index)
+                    self.device_box.blockSignals(False)
+                return
+
+        if self.main_window.binding_port == self.runtime.port_id:
+            self.main_window.cancel_binding(
+                "Binding cancelled because the input device changed"
+            )
+
+        self.model.change_device(
+            new_device_id,
+            clear_bindings=True,
+        )
+        self.runtime.last_state = (0, 0, 0, 0)
+        self.main_window.previous_snapshot = (
+            self.main_window.device_manager.snapshot(
+                self.main_window.held_keys
+            )
+        )
+        self.refresh_binding_table()
+        self.clear_binding_status(
+            "Input device changed; all mappings cleared"
+        )
+        self.main_window.update_port_cards()
 
     def _enabled_changed(self, enabled):
         self.model.enabled = bool(enabled)

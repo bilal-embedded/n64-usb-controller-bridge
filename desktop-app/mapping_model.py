@@ -80,6 +80,45 @@ class MappingModel:
         self.accessory_mode = int(accessory_mode)
         self.bindings = {}
 
+    @staticmethod
+    def _source_device_id(source):
+        """Return the logical device id encoded in a binding source."""
+        if not isinstance(source, str):
+            return None
+
+        if source.startswith("kb:"):
+            return "combined-keyboard"
+
+        if source.startswith("rawkbd:"):
+            try:
+                _prefix, device_id, _token = source.split(":", 2)
+                return device_id
+            except ValueError:
+                return None
+
+        if source.startswith("joy"):
+            return source.split(":", 1)[0]
+
+        return None
+
+    def _source_matches_assigned_device(self, source):
+        """True only when a binding belongs to this port's assigned device."""
+        return self._source_device_id(source) == self.device_id
+
+    def change_device(self, device_id, *, clear_bindings=False):
+        """Assign a new device and optionally clear device-specific mappings.
+
+        Returns True when the assigned device actually changed.
+        """
+        new_device_id = str(device_id)
+        if new_device_id == self.device_id:
+            return False
+
+        self.device_id = new_device_id
+        if clear_bindings:
+            self.bindings.clear()
+        return True
+
     def save(self, path):
         with open(path, "w", encoding="utf-8") as file:
             json.dump(
@@ -213,14 +252,21 @@ class MappingModel:
 
         for target, (byte_index, mask) in N64_BUTTONS.items():
             source = self.bindings.get(target)
-            if source and self._digital(source, snapshot):
+            if (
+                source
+                and self._source_matches_assigned_device(source)
+                and self._digital(source, snapshot)
+            ):
                 button_bytes[byte_index] |= mask
 
         analog_axes = {"x": 0.0, "y": 0.0}
 
         for target, axis_name in ANALOG_STICK.items():
             source = self.bindings.get(target)
-            if not source:
+            if (
+                not source
+                or not self._source_matches_assigned_device(source)
+            ):
                 continue
 
             value = self._analog(source, snapshot)
@@ -234,7 +280,11 @@ class MappingModel:
 
         for target, (axis_name, sign) in DIGITAL_STICK.items():
             source = self.bindings.get(target)
-            if source and self._digital(source, snapshot):
+            if (
+                source
+                and self._source_matches_assigned_device(source)
+                and self._digital(source, snapshot)
+            ):
                 digital_axes[axis_name] += sign
 
         output = {}

@@ -54,7 +54,7 @@ def test_no_bindings_return_neutral_state():
     "joy0:hat99:up",
 ])
 def test_unknown_or_out_of_range_sources_are_ignored(source):
-    model = MappingModel()
+    model = MappingModel(device_id="joy0")
     model.bindings = {"A": source, "Stick X axis": source, "Stick X+": source}
     snap = joy_snap(axes=[1.0], buttons=[0], hats=[(0, 0)])
 
@@ -68,7 +68,7 @@ def test_unknown_or_out_of_range_sources_are_ignored(source):
     ("right", (1, 0), (0x80, 0)),
 ])
 def test_hat_directions_map_to_digital_controls(direction, hat, expected):
-    model = MappingModel()
+    model = MappingModel(device_id="joy0")
     model.bindings = {"A": f"joy0:hat0:{direction}"}
 
     assert model.build_state(joy_snap(hats=[hat]))[:2] == expected
@@ -82,7 +82,7 @@ def test_hat_directions_map_to_digital_controls(direction, hat, expected):
 ])
 def test_digital_axis_threshold_boundaries(axis_value, expected_x):
     target = "Stick X+" if axis_value > 0 else "Stick X-"
-    model = MappingModel()
+    model = MappingModel(device_id="joy0")
     model.bindings = {target: "joy0:axis0:+" if axis_value > 0 else "joy0:axis0:-"}
 
     assert model.build_state(joy_snap(axes=[axis_value]))[2] == expected_x
@@ -93,14 +93,14 @@ def test_digital_axis_threshold_boundaries(axis_value, expected_x):
     (0.08, round(0.08 * STICK_MAX)),
 ])
 def test_analog_deadzone_boundary(axis_value, expected_x):
-    model = MappingModel()
+    model = MappingModel(device_id="joy0")
     model.bindings = {"Stick X axis": "joy0:axis0"}
 
     assert model.build_state(joy_snap(axes=[axis_value]))[2] == expected_x
 
 
 def test_analog_x_positive_negative_and_twos_complement_byte():
-    model = MappingModel()
+    model = MappingModel(device_id="joy0")
     model.bindings = {"Stick X axis": "joy0:axis0"}
 
     assert model.build_state(joy_snap(axes=[1.0]))[2] == STICK_MAX
@@ -110,7 +110,7 @@ def test_analog_x_positive_negative_and_twos_complement_byte():
 
 
 def test_analog_y_is_inverted_from_sdl_to_n64_direction():
-    model = MappingModel()
+    model = MappingModel(device_id="joy0")
     model.bindings = {"Stick Y axis": "joy0:axis1"}
 
     assert model.build_state(joy_snap(axes=[0.0, -1.0]))[3] == STICK_MAX
@@ -118,7 +118,7 @@ def test_analog_y_is_inverted_from_sdl_to_n64_direction():
 
 
 def test_analog_stick_values_are_clamped_to_n64_range():
-    model = MappingModel()
+    model = MappingModel(device_id="joy0")
     model.bindings = {"Stick X axis": "joy0:axis0"}
 
     assert model.build_state(joy_snap(axes=[2.0]))[2] == STICK_MAX
@@ -133,30 +133,32 @@ def test_opposite_digital_stick_directions_cancel_to_zero():
 
 
 def test_digital_stick_wins_when_larger_than_analog():
-    model = MappingModel()
-    model.bindings = {"Stick X axis": "joy0:axis0", "Stick X+": "kb:68"}
-    snap = joy_snap(axes=[0.25])
-    snap["keys"] = {68}
-
+    model = MappingModel(device_id="joy0")
+    model.bindings = {
+        "Stick X axis": "joy0:axis0",
+        "Stick X+": "joy0:btn0",
+    }
+    snap = joy_snap(axes=[0.25], buttons=[1])
     assert model.build_state(snap)[2] == STICK_MAX
-
-
 def test_analog_stick_wins_tie_against_digital_direction():
-    model = MappingModel()
-    model.bindings = {"Stick X axis": "joy0:axis0", "Stick X-": "kb:65"}
-    snap = joy_snap(axes=[1.0])
-    snap["keys"] = {65}
-
+    model = MappingModel(device_id="joy0")
+    model.bindings = {
+        "Stick X axis": "joy0:axis0",
+        "Stick X-": "joy0:btn0",
+    }
+    snap = joy_snap(axes=[1.0], buttons=[1])
     assert model.build_state(snap)[2] == STICK_MAX
-
-
 def test_profile_save_and_load_preserves_bindings(tmp_path):
     profile_path = tmp_path / "profile.json"
-    saved = MappingModel()
-    saved.bindings = {"A": "kb:65", "Stick X axis": "joy0:axis0"}
-
+    saved = MappingModel(device_id="joy0")
+    saved.bindings = {
+        "A": "joy0:btn0",
+        "Stick X axis": "joy0:axis0",
+    }
     saved.save(profile_path)
+
     loaded = MappingModel()
     loaded.load(profile_path)
 
+    assert loaded.device_id == "joy0"
     assert loaded.bindings == saved.bindings
