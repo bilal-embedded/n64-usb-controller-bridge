@@ -48,6 +48,21 @@
 #define PORT_GLOBAL 0xFF
 #define IMPLEMENTED_PORT_COUNT 1u
 
+// RC1 has exactly one physical Joybus binding.
+//
+// IMPORTANT: Do not increase IMPLEMENTED_PORT_COUNT until each physical
+// Joybus RX/TX SM and GPIO has an explicit port-index binding.
+#define RC1_JOYBUS_PORT_INDEX 0u
+
+_Static_assert(
+    IMPLEMENTED_PORT_COUNT == 1u,
+    "Add per-port Joybus SM/GPIO bindings before enabling multiple ports"
+);
+_Static_assert(
+    RC1_JOYBUS_PORT_INDEX < IMPLEMENTED_PORT_COUNT,
+    "RC1 Joybus port index is outside the implemented port range"
+);
+
 #define FW_VERSION_MAJOR 0u
 #define FW_VERSION_MINOR 2u
 
@@ -776,7 +791,8 @@ static void core1_joybus_service(void) {
                     jb_cmd_ff++;
                 }
 
-                uint32_t meta = shared_state[0].meta_word;
+                uint32_t meta =
+                    shared_state[RC1_JOYBUS_PORT_INDEX].meta_word;
                 bool connected = ((meta >> 24) & 1u) != 0u;
 
                 if (!connected) {
@@ -806,7 +822,8 @@ static void core1_joybus_service(void) {
             if (cmd == 0x01u) {
                 jb_cmd_01++;
 
-                uint32_t meta = shared_state[0].meta_word;
+                uint32_t meta =
+                    shared_state[RC1_JOYBUS_PORT_INDEX].meta_word;
                 bool connected = ((meta >> 24) & 1u) != 0u;
 
                 if (!connected) {
@@ -814,7 +831,8 @@ static void core1_joybus_service(void) {
                     continue;
                 }
 
-                uint32_t poll_word = shared_state[0].poll_word;
+                uint32_t poll_word =
+                    shared_state[RC1_JOYBUS_PORT_INDEX].poll_word;
                 bool sent = send_joybus_reply(
                     g_tx_pio,
                     g_tx_sm,
