@@ -105,7 +105,6 @@ _Static_assert(sizeof(shared_port_state_t) == 8, "shared state must be two words
 _Static_assert(_Alignof(shared_port_state_t) >= 4, "shared state must be aligned");
 
 static shared_port_state_t shared_state[4] __attribute__((aligned(4)));
-static volatile uint8_t accessory_mode[4];
 
 static uint32_t host_last_update_us[4];
 static uint32_t host_watchdog_disconnects[4];
@@ -370,10 +369,30 @@ static void send_heartbeat_response(uint16_t seq) {
     );
 }
 
-static uint32_t build_meta_word(bool connected) {
+static uint8_t identity_status_from_accessory(uint8_t accessory) {
+    switch (accessory) {
+        case ACC_NONE:
+            return N64_STATUS_NO_PAK;
+
+        default:
+            // TODO(Pak): Add Controller Pak and Rumble Pak identity-status
+            // mappings only after their Joybus command paths are implemented.
+            // Until then, unsupported accessory modes are rejected before
+            // publish_port_state() is called.
+            return N64_STATUS_NO_PAK;
+    }
+}
+
+static uint32_t build_meta_word(
+    bool connected,
+    uint8_t accessory
+) {
+    uint8_t identity_status =
+        identity_status_from_accessory(accessory);
+
     return ((uint32_t)N64_ID0) |
            ((uint32_t)N64_ID1 << 8) |
-           ((uint32_t)N64_STATUS_NO_PAK << 16) |
+           ((uint32_t)identity_status << 16) |
            ((uint32_t)(connected ? 1u : 0u) << 24);
 }
 
@@ -384,11 +403,14 @@ static void publish_port_state(
     uint8_t new_accessory_mode
 ) {
     // Publish payload first and connected state last. Core 1 reads connected
-    // from meta_word before consuming poll_word.
+    // and identity status from meta_word before consuming poll_word.
+    uint8_t effective_accessory =
+        connected ? new_accessory_mode : ACC_NONE;
+
     shared_state[port].poll_word = connected ? poll_word : 0u;
-    accessory_mode[port] = connected ? new_accessory_mode : ACC_NONE;
     __dmb();
-    shared_state[port].meta_word = build_meta_word(connected);
+    shared_state[port].meta_word =
+        build_meta_word(connected, effective_accessory);
 }
 
 static void handle_valid_frame(const uint8_t *frame, uint len) {
@@ -820,8 +842,8 @@ int main(void) {
 
     for (uint i = 0; i < 4u; i++) {
         shared_state[i].poll_word = 0u;
-        shared_state[i].meta_word = build_meta_word(false);
-        accessory_mode[i] = ACC_NONE;
+        shared_state[i].meta_word =
+            build_meta_word(false, ACC_NONE);
         host_last_update_us[i] = 0u;
         host_watchdog_disconnects[i] = 0u;
     }
