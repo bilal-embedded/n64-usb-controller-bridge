@@ -489,24 +489,65 @@ class MainWindow(QMainWindow):
         )
 
     def eventFilter(self, watched, event):
-        """Keep gameplay Space from clicking whichever GUI control has focus."""
-        if (
-            event.type() in (QEvent.KeyPress, QEvent.KeyRelease)
-            and event.key() == Qt.Key_Space
-            and isinstance(watched, (QAbstractButton, QComboBox))
-        ):
-            if event.type() == QEvent.KeyPress:
-                if not event.isAutoRepeat():
-                    if self.binding_port is not None:
+        """Key routing for the GUI.
+
+        Two distinct cases:
+
+        1. While a bind is active (binding_port set): swallow EVERY key so it
+           cannot reach the focused table/combo (which would otherwise treat
+           letters as cell-search and arrows as navigation - the "selection
+           jumps" bug). For a combined-keyboard port, capture the first key as
+           the binding here. For raw-keyboard / gamepad ports, the actual
+           capture happens in tick() via detect_new_input, but we still swallow
+           the key so the table never moves.
+
+        2. When NOT binding: only swallow Space / arrows / Enter so a focused
+           button or combo box isn't accidentally toggled. Other keys pass
+           through normally.
+        """
+        if event.type() in (QEvent.KeyPress, QEvent.KeyRelease):
+            key = event.key()
+
+            # --- Case 1: a bind is in progress ---
+            if self.binding_port is not None:
+                if event.type() == QEvent.KeyPress and not event.isAutoRepeat():
+                    if key == Qt.Key_Escape:
+                        self.cancel_binding()
+                    else:
                         runtime = self.ports[self.binding_port]
                         if runtime.model.device_id == "combined-keyboard":
-                            self.assign_binding(f"kb:{event.key()}")
-                    self.held_keys.add(event.key())
-            elif not event.isAutoRepeat():
-                self.held_keys.discard(event.key())
+                            # Combined keyboard binds immediately from Qt.
+                            self.assign_binding(f"kb:{key}")
+                        else:
+                            # Raw-keyboard / gamepad: also feed held_keys so a
+                            # combined fallback stays consistent; real capture
+                            # is in tick(). Either way, do not let the key reach
+                            # the table.
+                            self.held_keys.add(key)
+                elif (
+                    event.type() == QEvent.KeyRelease
+                    and not event.isAutoRepeat()
+                ):
+                    self.held_keys.discard(key)
 
-            event.accept()
-            return True
+                # Swallow the key entirely during binding.
+                event.accept()
+                return True
+
+            # --- Case 2: not binding - only guard nav/activation keys ---
+            is_nav_key = key in (
+                Qt.Key_Space, Qt.Key_Up, Qt.Key_Down,
+                Qt.Key_Left, Qt.Key_Right, Qt.Key_Enter, Qt.Key_Return,
+            )
+            if is_nav_key:
+                if event.type() == QEvent.KeyPress:
+                    if not event.isAutoRepeat():
+                        self.held_keys.add(key)
+                elif not event.isAutoRepeat():
+                    self.held_keys.discard(key)
+
+                event.accept()
+                return True
 
         return super().eventFilter(watched, event)
 
@@ -685,20 +726,13 @@ class MainWindow(QMainWindow):
         self.binding_target = None
 
     def keyPressEvent(self, event):
+        # Binding capture and nav-key handling are done in eventFilter (which
+        # sees keys before any focused widget). This handler only tracks plain
+        # held keys that the filter let through while NOT binding.
         if event.isAutoRepeat():
             return
-
-        if event.key() == Qt.Key_Escape and self.binding_target:
-            self.cancel_binding()
-            return
-
-        if self.binding_port is not None:
-            runtime = self.ports[self.binding_port]
-            if runtime.model.device_id == "combined-keyboard":
-                self.assign_binding(f"kb:{event.key()}")
-                return
-
-        self.held_keys.add(event.key())
+        if self.binding_port is None:
+            self.held_keys.add(event.key())
 
     def keyReleaseEvent(self, event):
         if not event.isAutoRepeat():

@@ -232,26 +232,70 @@ else:
             return int(value or 0)
 
         @staticmethod
+        def _physical_key(path: str) -> str:
+            r"""Collapse multiple HID collections of ONE physical device.
+
+            A single wireless receiver / keyboard often exposes several HID
+            top-level collections, whose Raw Input paths differ only by the
+            &Col0N (collection) and &MI_0N (interface) fragments, e.g.
+              \\?\HID#VID_25A7&PID_FA70&MI_00&Col01#...
+              \\?\HID#VID_25A7&PID_FA70&MI_00&Col02#...
+            Stripping those fragments groups them as one physical keyboard, so
+            "Physical Keyboard 1..5" from one receiver collapses to one entry.
+            """
+            import re
+            key = path.casefold()
+            # drop the trailing #{GUID} interface-class part if present
+            key = key.split("#{", 1)[0]
+            # remove collection and interface fragments
+            key = re.sub(r"&col[0-9a-f]{2}", "", key)
+            key = re.sub(r"&mi_[0-9a-f]{2}", "", key)
+            return key
+
+        @staticmethod
         def _stable_id(path: str) -> str:
+            # Stable across runs AND across the device's separate collections,
+            # because it hashes the physical-device key, not the raw path.
             digest = hashlib.sha1(
-                path.casefold().encode("utf-8", errors="replace")
+                RawKeyboardManager._physical_key(path).encode(
+                    "utf-8", errors="replace"
+                )
             ).hexdigest()[:12]
             return f"rawkbd-{digest}"
 
         @staticmethod
         def _display_name(path: str, index: int) -> str:
             upper = path.upper()
-            vid = "????"
-            pid = "????"
+            vid, pid = "????", "????"
+            if "VID_" in upper: vid = upper.split("VID_", 1)[1][:4]
+            if "PID_" in upper: pid = upper.split("PID_", 1)[1][:4]
 
-            marker = "VID_"
-            if marker in upper:
-                vid = upper.split(marker, 1)[1][:4]
-            marker = "PID_"
-            if marker in upper:
-                pid = upper.split(marker, 1)[1][:4]
+            real_name = None
+            try:
+                import winreg, re
+                vid_pid_match = re.search(r'(VID_[0-9A-F]{4}&PID_[0-9A-F]{4})', path, re.IGNORECASE)
+                if vid_pid_match:
+                    base_path = "SYSTEM\\CurrentControlSet\\Enum\\USB\\" + vid_pid_match.group(1).upper()
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base_path) as key:
+                        subkey_name = winreg.EnumKey(key, 0)
+                        with winreg.OpenKey(key, subkey_name) as subkey:
+                            for val_name in ("FriendlyName", "DeviceDesc"):
+                                try:
+                                    val, _ = winreg.QueryValueEx(subkey, val_name)
+                                    if val:
+                                        if val.startswith("@") and ";" in val:
+                                            val = val.split(";")[-1]
+                                        if val and val != "USB Input Device":
+                                            real_name = val
+                                            break
+                                except OSError:
+                                    continue
+            except Exception:
+                pass
 
-            return f"Physical Keyboard {index + 1} (VID {vid}, PID {pid})"
+            if real_name:
+                return real_name
+            return f"USB Keyboard {index + 1} (VID {vid}, PID {pid})"
 
         def _device_path(self, handle) -> str:
             size = wintypes.UINT(0)
@@ -317,14 +361,37 @@ else:
                 old_pressed = self._pressed
                 new_pressed: Dict[str, Set[int]] = {}
 
-                for index, (handle_value, path) in enumerate(device_rows):
+                # Track first-seen order so the visible numbering is stable.
+                seen_order: Dict[str, int] = {}
+
+                for handle_value, path in device_rows:
+                    # Drop devices whose path can't even resolve a VID. These are
+                    # never usable physical keyboards (e.g. the "VID ????" junk).
+                    if "VID_" not in path.upper():
+                        continue
+
                     device_id = self._stable_id(path)
+
+                    # ALWAYS map this collection's handle to the physical device,
+                    # so a keystroke arriving on ANY collection is attributed to
+                    # the one deduped device.
+                    handle_to_id[handle_value] = device_id
+
+                    if device_id in devices:
+                        # Already created from a sibling collection; just keep
+                        # the handle mapping above. One physical keyboard, one
+                        # list entry.
+                        continue
+
+                    index = len(seen_order)
+                    seen_order[device_id] = index
+                    name = self._display_name(path, index)
+
                     devices[device_id] = RawKeyboardDevice(
                         device_id=device_id,
-                        name=self._display_name(path, index),
+                        name=name,
                         path=path,
                     )
-                    handle_to_id[handle_value] = device_id
                     new_pressed[device_id] = set(
                         old_pressed.get(device_id, set())
                     )
