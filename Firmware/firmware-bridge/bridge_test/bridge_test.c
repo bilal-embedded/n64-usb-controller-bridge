@@ -997,14 +997,6 @@ int main(void) {
         host_watchdog_disconnects[i] = 0u;
     }
 
-    const joybus_port_binding_t *active_binding =
-        &JOYBUS_PORT_BINDINGS[RC1_JOYBUS_PORT_INDEX];
-
-    PIO tx_pio = active_binding->tx_pio;
-    uint tx_sm = active_binding->tx_sm;
-    PIO rx_pio = active_binding->rx_pio;
-    uint rx_sm = active_binding->rx_sm;
-
     uint tx_offset_pio0 =
         pio_add_program(pio0, &joybus_reply_console_program);
     uint rx_offset_pio0 =
@@ -1014,25 +1006,30 @@ int main(void) {
     uint rx_offset_pio1 =
         pio_add_program(pio1, &joybus_cmd_rx_program);
 
-    uint tx_offset =
-        active_binding->tx_pio == pio0 ? tx_offset_pio0 : tx_offset_pio1;
-    uint rx_offset =
-        active_binding->rx_pio == pio0 ? rx_offset_pio0 : rx_offset_pio1;
+    for (uint port_index = 0; port_index < 4u; port_index++) {
+        const joybus_port_binding_t *binding =
+            &JOYBUS_PORT_BINDINGS[port_index];
 
-    pio_sm_config rx_config;
-    init_joybus_port(
-        active_binding,
-        tx_offset,
-        rx_offset,
-        &rx_config
-    );
+        uint tx_offset =
+            binding->tx_pio == pio0 ? tx_offset_pio0 : tx_offset_pio1;
+        uint rx_offset =
+            binding->rx_pio == pio0 ? rx_offset_pio0 : rx_offset_pio1;
 
-    joybus_runtime[RC1_JOYBUS_PORT_INDEX].tx_pio = tx_pio;
-    joybus_runtime[RC1_JOYBUS_PORT_INDEX].tx_sm = tx_sm;
-    joybus_runtime[RC1_JOYBUS_PORT_INDEX].rx_pio = rx_pio;
-    joybus_runtime[RC1_JOYBUS_PORT_INDEX].rx_sm = rx_sm;
-    joybus_runtime[RC1_JOYBUS_PORT_INDEX].rx_offset = rx_offset;
-    joybus_runtime[RC1_JOYBUS_PORT_INDEX].rx_config = rx_config;
+        pio_sm_config rx_config;
+        init_joybus_port(
+            binding,
+            tx_offset,
+            rx_offset,
+            &rx_config
+        );
+
+        joybus_runtime[port_index].tx_pio = binding->tx_pio;
+        joybus_runtime[port_index].tx_sm = binding->tx_sm;
+        joybus_runtime[port_index].rx_pio = binding->rx_pio;
+        joybus_runtime[port_index].rx_sm = binding->rx_sm;
+        joybus_runtime[port_index].rx_offset = rx_offset;
+        joybus_runtime[port_index].rx_config = rx_config;
+    }
 
     configure_bus_priority();
     multicore_launch_core1(core1_joybus_service);
