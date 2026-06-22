@@ -38,7 +38,12 @@
 #include "joybus_cmd_rx.pio.h"
 #include "joybus_reply_console.pio.h"
 
-#define DATA_PIN 15
+#define PORT1_DATA_PIN 15u
+#define PORT2_DATA_PIN 14u
+#define PORT3_DATA_PIN 13u
+#define PORT4_DATA_PIN 12u
+
+#define DATA_PIN PORT1_DATA_PIN
 
 #define MAGIC0 'U'
 #define MAGIC1 'P'
