@@ -897,7 +897,10 @@ static void core1_joybus_service(void) {
     irq_set_mask_enabled(0xFFFFFFFFu, false);
 
     while (true) {
-        service_joybus_port(RC1_JOYBUS_PORT_INDEX);
+        for (uint port_index = 0; port_index < 4u; port_index++) {
+            service_joybus_port(port_index);
+        }
+
         tight_loop_contents();
     }
 }
