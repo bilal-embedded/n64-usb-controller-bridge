@@ -119,16 +119,72 @@ class MappingModel:
             self.bindings.clear()
         return True
 
+    @staticmethod
+    def _binding_sources(value):
+        """Return a normalized list of binding source strings.
+
+        RC1/RC2 compatibility:
+          - Version 1/2 profiles used one string per target.
+          - Version 3 profiles use a list of strings per target.
+        The runtime accepts both forms so older tests/profiles keep working.
+        """
+        if value is None:
+            return []
+
+        if isinstance(value, str):
+            return [value] if value else []
+
+        if isinstance(value, (list, tuple)):
+            return [str(item) for item in value if str(item)]
+
+        return []
+
+    def binding_sources(self, target):
+        return self._binding_sources(self.bindings.get(target))
+
+    def binding_text(self, target):
+        return "; ".join(self.binding_sources(target))
+
+    def add_binding(self, target, source):
+        source = str(source)
+        sources = self.binding_sources(target)
+        if source and source not in sources:
+            sources.append(source)
+        if sources:
+            self.bindings[target] = sources
+        else:
+            self.bindings.pop(target, None)
+
+    def set_binding(self, target, source):
+        source = str(source)
+        if source:
+            self.bindings[target] = [source]
+        else:
+            self.bindings.pop(target, None)
+
+    def clear_binding(self, target):
+        self.bindings.pop(target, None)
+
+    def clear_all_bindings(self):
+        self.bindings.clear()
+
+    def _serializable_bindings(self):
+        return {
+            target: self.binding_sources(target)
+            for target in self.bindings
+            if self.binding_sources(target)
+        }
+
     def save(self, path):
         with open(path, "w", encoding="utf-8") as file:
             json.dump(
                 {
-                    "version": 2,
+                    "version": 3,
                     "port_id": self.port_id,
                     "device_id": self.device_id,
                     "enabled": self.enabled,
                     "accessory_mode": self.accessory_mode,
-                    "bindings": self.bindings,
+                    "bindings": self._serializable_bindings(),
                 },
                 file,
                 indent=2,
@@ -138,7 +194,12 @@ class MappingModel:
         with open(path, encoding="utf-8") as file:
             data = json.load(file)
 
-        self.bindings = dict(data.get("bindings", {}))
+        raw_bindings = dict(data.get("bindings", {}))
+        self.bindings = {
+            target: self._binding_sources(value)
+            for target, value in raw_bindings.items()
+            if self._binding_sources(value)
+        }
 
         if int(data.get("version", 1)) >= 2:
             self.device_id = str(
@@ -251,41 +312,38 @@ class MappingModel:
         button_bytes = [0, 0]
 
         for target, (byte_index, mask) in N64_BUTTONS.items():
-            source = self.bindings.get(target)
-            if (
-                source
-                and self._source_matches_assigned_device(source)
-                and self._digital(source, snapshot)
-            ):
-                button_bytes[byte_index] |= mask
+            for source in self.binding_sources(target):
+                if (
+                    self._source_matches_assigned_device(source)
+                    and self._digital(source, snapshot)
+                ):
+                    button_bytes[byte_index] |= mask
+                    break
 
         analog_axes = {"x": 0.0, "y": 0.0}
 
         for target, axis_name in ANALOG_STICK.items():
-            source = self.bindings.get(target)
-            if (
-                not source
-                or not self._source_matches_assigned_device(source)
-            ):
-                continue
+            for source in self.binding_sources(target):
+                if not self._source_matches_assigned_device(source):
+                    continue
 
-            value = self._analog(source, snapshot)
-            if axis_name == "y":
-                value = -value
+                value = self._analog(source, snapshot)
+                if axis_name == "y":
+                    value = -value
 
-            if abs(value) > abs(analog_axes[axis_name]):
-                analog_axes[axis_name] = value
+                if abs(value) > abs(analog_axes[axis_name]):
+                    analog_axes[axis_name] = value
 
         digital_axes = {"x": 0, "y": 0}
 
         for target, (axis_name, sign) in DIGITAL_STICK.items():
-            source = self.bindings.get(target)
-            if (
-                source
-                and self._source_matches_assigned_device(source)
-                and self._digital(source, snapshot)
-            ):
-                digital_axes[axis_name] += sign
+            for source in self.binding_sources(target):
+                if (
+                    self._source_matches_assigned_device(source)
+                    and self._digital(source, snapshot)
+                ):
+                    digital_axes[axis_name] += sign
+                    break
 
         output = {}
 

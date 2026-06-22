@@ -161,4 +161,35 @@ def test_profile_save_and_load_preserves_bindings(tmp_path):
     loaded.load(profile_path)
 
     assert loaded.device_id == "joy0"
-    assert loaded.bindings == saved.bindings
+    assert loaded.bindings == {
+        "A": ["joy0:btn0"],
+        "Stick X axis": ["joy0:axis0"],
+    }
+
+
+def test_multiple_sources_can_trigger_one_n64_button():
+    model = MappingModel()
+    model.bindings = {"A": ["kb:65", "kb:66"]}
+
+    assert model.build_state(kb_snap(65))[0] == 0x80
+    assert model.build_state(kb_snap(66))[0] == 0x80
+    assert model.build_state(kb_snap(67))[0] == 0x00
+
+
+def test_add_binding_does_not_duplicate_same_source():
+    model = MappingModel()
+    model.add_binding("A", "kb:65")
+    model.add_binding("A", "kb:65")
+
+    assert model.bindings["A"] == ["kb:65"]
+
+
+def test_clear_single_binding_leaves_other_targets():
+    model = MappingModel()
+    model.add_binding("A", "kb:65")
+    model.add_binding("B", "kb:66")
+
+    model.clear_binding("A")
+
+    assert "A" not in model.bindings
+    assert model.bindings["B"] == ["kb:66"]

@@ -126,9 +126,9 @@ class PortSettingsDialog(QDialog):
         option_row.addStretch()
         layout.addLayout(option_row)
 
-        self.table = QTableWidget(len(ALL_TARGETS), 3)
+        self.table = QTableWidget(len(ALL_TARGETS), 4)
         self.table.setHorizontalHeaderLabels(
-            ["N64 control", "Bound source", ""]
+            ["N64 control", "Bound source(s)", "Add", "Clear"]
         )
         self.table.horizontalHeader().setSectionResizeMode(
             0,
@@ -146,12 +146,12 @@ class PortSettingsDialog(QDialog):
             self.table.setItem(row, 0, target_item)
 
             binding_item = QTableWidgetItem(
-                self.model.bindings.get(target, "")
+                self.model.binding_text(target)
             )
             binding_item.setFlags(Qt.ItemIsEnabled)
             self.table.setItem(row, 1, binding_item)
 
-            bind_button = QPushButton("Bind")
+            bind_button = QPushButton("Add Bind")
             bind_button.clicked.connect(
                 lambda _checked=False, name=target:
                 self.main_window.start_bind(
@@ -160,6 +160,13 @@ class PortSettingsDialog(QDialog):
                 )
             )
             self.table.setCellWidget(row, 2, bind_button)
+
+            clear_button = QPushButton("Clear")
+            clear_button.clicked.connect(
+                lambda _checked=False, name=target:
+                self.clear_target_mapping(name)
+            )
+            self.table.setCellWidget(row, 3, clear_button)
 
         layout.addWidget(self.table)
 
@@ -239,7 +246,7 @@ class PortSettingsDialog(QDialog):
     def refresh_binding_table(self):
         for row, target in enumerate(ALL_TARGETS):
             self.table.item(row, 1).setText(
-                self.model.bindings.get(target, "")
+                self.model.binding_text(target)
             )
 
     def _device_changed(self, index):
@@ -345,8 +352,13 @@ class PortSettingsDialog(QDialog):
         self.clear_binding_status(f"Loaded {path}")
         self.main_window.update_port_cards()
 
+    def clear_target_mapping(self, target):
+        self.model.clear_binding(target)
+        self.refresh_binding_table()
+        self.clear_binding_status(f"Cleared mapping for {target}")
+
     def clear_mappings(self):
-        self.model.bindings.clear()
+        self.model.clear_all_bindings()
         self.refresh_binding_table()
         self.clear_binding_status("All mappings cleared")
 
@@ -356,7 +368,7 @@ class MainWindow(QMainWindow):
         super().__init__()
 
         self.setWindowTitle(
-            "N64 USB Controller Bridge - RC1"
+            "N64 USB Controller Bridge - RC2"
         )
         self.resize(900, 660)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -710,12 +722,12 @@ class MainWindow(QMainWindow):
             return
 
         runtime = self.ports[self.binding_port]
-        runtime.model.bindings[self.binding_target] = source
+        runtime.model.add_binding(self.binding_target, source)
 
         if runtime.settings_dialog:
             runtime.settings_dialog.refresh_binding_table()
             runtime.settings_dialog.clear_binding_status(
-                f"Bound {self.binding_target} <- {source}"
+                f"Added bind {self.binding_target} <- {source}"
             )
 
         self.statusBar().showMessage(

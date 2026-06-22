@@ -37,7 +37,7 @@ def test_version_one_profile_compatibility(tmp_path):
     model = MappingModel(port_id=0)
     model.load(profile)
 
-    assert model.bindings["A"] == "kb:32"
+    assert model.bindings["A"] == ["kb:32"]
     assert model.device_id == "combined-keyboard"
 
 
@@ -57,7 +57,7 @@ def test_version_two_profile_round_trip(tmp_path):
 
     assert restored.device_id == "rawkbd-123"
     assert restored.enabled is True
-    assert restored.bindings == model.bindings
+    assert restored.bindings == {"B": ["rawkbd:rawkbd-123:key66"]}
 
 
 def test_build_state_ignores_binding_from_unassigned_raw_keyboard():
