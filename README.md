@@ -5,7 +5,20 @@ A desktop-to-Raspberry Pi Pico system that converts keyboard or USB game-control
 
 The project is designed so that the desktop application owns input discovery, mapping, profiles, and user interaction, while the Raspberry Pi Pico acts as a low-latency bridge between the desktop and the Nintendo 64 console.
 
-> **Current release status:** RC1 pre-client test build. One physical N64 controller port is implemented and fully validated on a two-Pico bench. The desktop application is four-port-ready, but Ports 2-4 remain disabled because the current firmware reports `port_count = 1`. Real Nintendo 64 validation is still pending.
+> **Current release status:** RC2 four-port firmware branch. The firmware now reports `port_count = 4`, and all four Joybus data lines have passed individual two-Pico fake-console bench validation.
+>
+> Validated individual bench port bindings:
+>
+> - Port 1: Bridge Pico GP15
+> - Port 2: Bridge Pico GP14
+> - Port 3: Bridge Pico GP13
+> - Port 4: Bridge Pico GP12
+>
+> Each port was tested one at a time using the response-aware fake console. Individual-port tests showed `IDENTIFY OK: 05 00 02`, stable `STATE CONNECTED`, increasing poll counts, `misses=0`, and working A/B/Z input states.
+>
+> **Important validation gap:** concurrent multi-port polling has not yet been validated. The current bench setup used one fake-console data wire moved from port to port, so it does not prove that two or more N64 ports can be serviced correctly when commands arrive close together. A two-port concurrent bench test is the next required validation step before claiming full four-port operation.
+>
+> Real Nintendo 64 validation is still pending for the RC2 four-port firmware. Controller Pak and Rumble Pak support are still deferred.
 
 ---
 
@@ -40,27 +53,40 @@ The desktop application performs all mapping logic. The Pico does not decide whi
 ### Current development branch
 
 ```text
-rc1-preclient
+rc2-fw-four-port-bindings
 ```
 
-### Current RC1 milestone commits
+### Current RC2 milestone commits
 
 ```text
-8398280  stage K3: add RC1 protocol and input-device tests
-7cd2526  stage K2: add RC1 handshake multi-port GUI and Raw Input
-216c089  stage K1: add binary bridge responses and Core 1 hardening
-7e4797e  stage J: add response-aware hot-plug fake console
+26f6fea  feat(firmware): enable four joybus ports
+6020eb7  refactor(firmware): scan all joybus ports on core1
+c7528d4  refactor(firmware): initialize all joybus port runtimes
+07d6d34  refactor(firmware): load joybus programs on both PIO blocks
+5629c3a  refactor(firmware): extract per-port joybus service
+e75de8a  refactor(firmware): use per-port joybus runtime storage
+af09041  refactor(firmware): extract joybus port init helper
+516fd9b  refactor(firmware): use port binding for active joybus setup
+464081e  refactor(firmware): add joybus port binding table
+7ac2aaa  refactor(firmware): define four port data pins
 ```
 
 ### Current proven scope
 
-- One physical N64 controller port on Bridge GPIO15
+- Four physical Joybus data lines are implemented in firmware
+- Firmware reports `port_count = 4`
+- Port 1 individually bench validated on Bridge GPIO15
+- Port 2 individually bench validated on Bridge GPIO14
+- Port 3 individually bench validated on Bridge GPIO13
+- Port 4 individually bench validated on Bridge GPIO12
 - Reactive Joybus identity/reset response
 - Reactive Joybus controller polling response
+- Two-PIO-state-machine-per-port firmware architecture retained
+- Core 1 scans all four Joybus port runtimes
 - Desktop keyboard mapping
 - Independent physical-keyboard selection on Windows Raw Input
 - USB game-controller support in software through pygame/SDL
-- Four-port-ready desktop interface
+- Four-port desktop interface enabled by firmware `HELLO_RESP.port_count`
 - Binary desktop-to-Pico and Pico-to-desktop protocol
 - Binary HELLO handshake and capability discovery
 - Binary heartbeat health reporting
@@ -68,17 +94,17 @@ rc1-preclient
 - Core 0 / Core 1 firmware split
 - Host watchdog and safe disconnect behavior
 - Response-aware second-Pico fake console
-- Logic-analyzer waveform validation
-- Automated Python test suite: **61 tests passed**
+- Individual-port fake-console validation for identity and polling
+- Logic-analyzer waveform validation from earlier one-port RC1 timing work
+- Automated Python test suite: **71 tests passed** on the latest recorded desktop test run
 
 ### Not yet complete
 
+- Concurrent two-port / four-port bench validation
 - Validation on a real Nintendo 64 console
-- Physical Ports 2, 3, and 4
 - Controller Pak read/write support
 - Rumble Pak support
 - Controller Pak SRAM bank placement and DMA
-- Physical gamepad validation
 - Final end-user installer or packaged executable
 
 ---
@@ -90,14 +116,18 @@ The following statement is supported by current evidence:
 ```text
 The desktop application, binary USB protocol, dual-core bridge firmware,
 reactive Joybus identity/poll responses, physical-keyboard isolation,
-host-disconnect safety, and one-port fake-console validation are working.
+host-disconnect safety, and individual bench validation of all four
+physical Joybus data lines are working.
 ```
 
 The following statement is not yet supported:
 
 ```text
-The bridge has been accepted by a real Nintendo 64 console.
+The bridge has been accepted by a real Nintendo 64 console, or all four
+ports have been proven under concurrent multi-port polling.
 ```
+
+The current bench evidence proves that each physical port can work individually. It does not yet prove that multiple ports can be serviced correctly when commands arrive close together, as they may on a real N64. Concurrent two-port bench testing is the next required timing validation step.
 
 The fake console is a strong engineering test harness, but it is still a simulator created inside this project. A real N64 remains the final referee for console detection, game-specific polling behavior, connector wiring, signal integrity, and timing tolerance.
 
@@ -177,7 +207,7 @@ Core 1 does not perform:
 - Desktop mapping
 - GUI work
 
-For RC1, Core 1 interrupts are disabled and Core 1 is given higher RP2040 bus priority.
+For the current firmware, Core 1 interrupts are disabled and Core 1 is given higher RP2040 bus priority.
 
 ## 4.4 Shared state
 
@@ -197,7 +227,7 @@ bits 15..8   stick X
 bits 7..0    stick Y
 ```
 
-The firmware currently allocates state for four logical ports, but only Port 0 is connected to active Joybus hardware in RC1.
+The firmware currently allocates state for four logical ports, and RC2 maps all four logical ports to physical Joybus GPIO/PIO bindings.
 
 ---
 
@@ -205,29 +235,33 @@ The firmware currently allocates state for four logical ports, but only Port 0 i
 
 The authoritative specification describes a preferred design with one combined receive/transmit PIO state machine per N64 port.
 
-RC1 deliberately retains the already-proven fallback design:
+RC2 deliberately retains the already-proven fallback design:
 
 ```text
 One PIO state machine receives console commands.
 One PIO state machine sends controller replies.
 ```
 
-For the current single port:
+Current RC2 port bindings:
 
 ```text
-PIO0 SM0  controller-side reply
-PIO0 SM1  console-command receive
-GPIO15    shared Joybus data line
+Port 1: PIO0 SM0 reply, PIO0 SM1 receive, GPIO15
+Port 2: PIO0 SM2 reply, PIO0 SM3 receive, GPIO14
+Port 3: PIO1 SM0 reply, PIO1 SM1 receive, GPIO13
+Port 4: PIO1 SM2 reply, PIO1 SM3 receive, GPIO12
 ```
 
-This choice was made to preserve the bench-validated timing path before the first real-N64 test. Replacing it with a new combined program immediately before client validation would introduce a new timing risk.
+This preserves the real-N64-validated RC1 timing architecture instead of switching to the specification’s combined one-state-machine design during RC2.
+
+Current Core 1 servicing is still blocking per reply: after starting one port’s reply, the firmware waits for that reply to finish before checking the next port. This is acceptable for individual-port bench validation, but concurrent multi-port polling must still be tested before claiming full four-port timing compatibility.
 
 This is a documented engineering decision, not an accidental deviation.
 
-Future four-port options are:
+Future four-port/timing options are:
 
-1. Keep the two-state-machine fallback and use both PIO blocks.
-2. Revisit the combined one-state-machine design after real-console results and Controller Pak timing requirements are known.
+1. Keep the two-state-machine fallback if concurrent bench and real-N64 testing pass.
+2. Convert Joybus service to a non-blocking per-port TX state machine if concurrent testing shows missed replies or delayed responses.
+3. Revisit the combined one-state-machine design only after real-console results and Controller Pak timing requirements are known.
 
 ---
 
@@ -292,7 +326,7 @@ The desktop clamps both analog axes to:
 
 ## 8. Binary USB Protocol
 
-All RC1 Bridge communication on the USB serial port is binary.
+All current Bridge communication on the USB serial port is binary.
 
 > Do not open the Bridge COM port in a text terminal while the GUI is connected. Text and binary programs cannot own the same COM port simultaneously.
 
@@ -345,11 +379,11 @@ Open serial port
 -> enable supported GUI ports
 ```
 
-Current RC1 reports:
+Current RC2 four-port firmware reports:
 
 ```text
 Firmware:     0.2
-Port count:   1
+Port count:   4
 Capabilities: 0x00000003
 ```
 
@@ -360,22 +394,19 @@ bit 0  basic controller identity and polling
 bit 1  host watchdog / connection safety
 ```
 
-Controller Pak, Rumble Pak, and four physical ports are not advertised.
+Controller Pak and Rumble Pak are not advertised.
 
 ### 8.4 HEARTBEAT
 
 The desktop sends periodic heartbeat requests. The firmware replies with four port-status bytes.
 
-Current GUI example:
+Example with all four controllers active:
 
 ```text
-Pico link: healthy | P1=0x01, P2=0x00, P3=0x00, P4=0x00
+Pico link: healthy | P1=0x01, P2=0x01, P3=0x01, P4=0x01
 ```
 
-This means:
-
-- Port 1 is available/enabled.
-- Ports 2-4 are not active in the current firmware.
+This means each port is connected at the firmware state level. Pak-mounted, Pak-dirty, and rumble-active bits are still zero because Controller Pak and Rumble Pak support are deferred.
 
 ### 8.5 INPUT_STATE payload
 
@@ -394,7 +425,7 @@ The current release supports basic controller input. Accessory controls are visi
 
 ### 8.6 ERROR response
 
-RC1 uses a four-byte ERROR payload:
+The firmware uses a four-byte ERROR payload:
 
 ```text
 error_code
@@ -407,15 +438,15 @@ Malformed COBS or CRC-corrupt data may be counted and dropped when a trustworthy
 
 ---
 
-## 9. Four-Port-Ready GUI
+## 9. Four-Port GUI
 
-The RC1 GUI shows four N64 port cards.
+The RC2 GUI shows four N64 port cards, and the current RC2 firmware reports `port_count = 4`.
 
 ```text
 Port 1  supported by current firmware
-Port 2  unavailable in current build
-Port 3  unavailable in current build
-Port 4  unavailable in current build
+Port 2  supported by current firmware
+Port 3  supported by current firmware
+Port 4  supported by current firmware
 ```
 
 Each port has an independent settings window containing:
@@ -433,7 +464,7 @@ Each port has an independent settings window containing:
 
 The GUI activates ports based on `HELLO_RESP.port_count`. It does not assume four physical ports exist.
 
-Current firmware reports `port_count = 1`, so only Port 1 can transmit state.
+Each port can send an independent `INPUT_STATE` packet. Individual bench validation has passed for each physical data line, but concurrent multi-port polling remains pending.
 
 ---
 
@@ -441,7 +472,7 @@ Current firmware reports `port_count = 1`, so only Port 1 can transmit state.
 
 Ordinary GUI keyboard events combine all attached keyboards into one logical keyboard.
 
-RC1 adds a Windows Raw Input backend so the application can distinguish physical keyboard devices.
+The GUI includes a Windows Raw Input backend so the application can distinguish physical keyboard devices.
 
 Example device list:
 
@@ -471,7 +502,7 @@ Profiles containing physical keyboard identifiers should be treated as local mac
 
 Qt normally treats Space as a click on the focused button or checkbox.
 
-RC1 includes an application-level filter so a mapped Space key does not accidentally:
+The GUI includes an application-level filter so a mapped Space key does not accidentally:
 
 - Re-open settings
 - Trigger Bind
@@ -597,15 +628,24 @@ LOW approximately 2 us
 then release HIGH
 ```
 
-Bench wiring uses:
+Individual-port bench wiring uses:
 
 ```text
-Bridge GPIO15 <-> Fake console GPIO15
-Bridge GND    <-> Fake console GND
-External pull-up on the shared Joybus line
+Bridge selected port GPIO <-> Fake console GPIO15
+Bridge GND                <-> Fake console GND
+1 kOhm pull-up from selected Joybus line to 3.3 V
 ```
 
-The project has used a 1 kOhm external pull-up to 3.3 V during bench validation.
+Validated individual port wiring:
+
+```text
+Port 1: Bridge GPIO15 <-> Fake console GPIO15
+Port 2: Bridge GPIO14 <-> Fake console GPIO15
+Port 3: Bridge GPIO13 <-> Fake console GPIO15
+Port 4: Bridge GPIO12 <-> Fake console GPIO15
+```
+
+The same fake-console data input was moved from port to port during validation. This proves individual port behavior, not concurrent multi-port timing.
 
 ---
 
@@ -621,7 +661,7 @@ The following have been validated:
 - Binary heartbeat response
 - Binary ERROR parsing
 - Firmware version and capability reporting
-- One-port availability reporting
+- Four-port availability reporting through `HELLO_RESP.port_count = 4`
 - Physical-keyboard enumeration
 - Two-keyboard isolation
 - Per-port mapping
@@ -632,6 +672,8 @@ The following have been validated:
 - Repeated approximately 60 Hz polling
 - Neutral state
 - A button
+- B button
+- Z button
 - D-Pad directions
 - Multiple simultaneous controls
 - Positive analog X
@@ -641,6 +683,22 @@ The following have been validated:
 - Controller response suppression while disconnected
 - Automatic fake-console re-identification
 - Automatic reconnect recovery
+- Individual Port 1 bench validation on GPIO15
+- Individual Port 2 bench validation on GPIO14
+- Individual Port 3 bench validation on GPIO13
+- Individual Port 4 bench validation on GPIO12
+- Individual A/B/Z input validation on each physical port
+
+### RC2 four-port individual bench validation
+
+| Port | Bridge GPIO | Fake-console result | Input result |
+|---|---:|---|---|
+| Port 1 | GP15 | `IDENTIFY OK: 05 00 02`, `STATE CONNECTED`, `misses=0` | A/B/Z passed |
+| Port 2 | GP14 | `IDENTIFY OK: 05 00 02`, `STATE CONNECTED`, `misses=0` | A/B/Z passed |
+| Port 3 | GP13 | `IDENTIFY OK: 05 00 02`, `STATE CONNECTED`, `misses=0` | A/B/Z passed |
+| Port 4 | GP12 | `IDENTIFY OK: 05 00 02`, `STATE CONNECTED`, `misses=0` | A/B/Z passed |
+
+These tests were performed one port at a time. Concurrent multi-port polling is not yet validated.
 
 ### Representative verified states
 
@@ -649,6 +707,8 @@ The following have been validated:
 | Identity | `05 00 02` | PASS |
 | Neutral | `00 00 00 00` | PASS |
 | A | `80 00 00 00` | PASS |
+| B | `40 00 00 00` | PASS |
+| Z | `20 00 00 00` | PASS |
 | D-Up | `08 00 00 00` | PASS |
 | D-Down | `04 00 00 00` | PASS |
 | D-Left | `02 00 00 00` | PASS |
@@ -667,10 +727,10 @@ cd "C:\Users\ChipVista-1\OneDrive - ChipVista\Projects\N64 Controller"
 py -3.13 -m pytest "desktop-app\tests" -q
 ```
 
-Current result:
+Latest recorded result:
 
 ```text
-61 passed
+71 passed
 ```
 
 ---
@@ -901,6 +961,46 @@ Current result:
 61 passed
 ```
 
+
+### RC2 - four physical Joybus port enablement
+
+Commits:
+
+```text
+7ac2aaa  refactor(firmware): define four port data pins
+464081e  refactor(firmware): add joybus port binding table
+516fd9b  refactor(firmware): use port binding for active joybus setup
+af09041  refactor(firmware): extract joybus port init helper
+e75de8a  refactor(firmware): use per-port joybus runtime storage
+5629c3a  refactor(firmware): extract per-port joybus service
+07d6d34  refactor(firmware): load joybus programs on both PIO blocks
+c7528d4  refactor(firmware): initialize all joybus port runtimes
+6020eb7  refactor(firmware): scan all joybus ports on core1
+26f6fea  feat(firmware): enable four joybus ports
+```
+
+Changed:
+
+- Added explicit GPIO bindings for Ports 1-4.
+- Added per-port Joybus binding and runtime tables.
+- Loaded Joybus PIO programs into both PIO0 and PIO1.
+- Initialized all four RX/TX PIO state-machine pairs.
+- Updated Core 1 to scan all four Joybus port runtimes.
+- Updated firmware `HELLO_RESP.port_count` from `1` to `4`.
+
+Validated:
+
+- Port 1 on GP15 passed individual fake-console bench validation.
+- Port 2 on GP14 passed individual fake-console bench validation.
+- Port 3 on GP13 passed individual fake-console bench validation.
+- Port 4 on GP12 passed individual fake-console bench validation.
+
+Boundary:
+
+- These were one-port-at-a-time tests using one fake-console data line moved between GPIOs.
+- Concurrent multi-port timing is still pending and is the next validation gate.
+- Real-N64 validation is still pending for RC2.
+
 ---
 
 ## 16. Repository Structure
@@ -996,11 +1096,13 @@ Connection flow:
 2. Select the Bridge Pico COM port.
 3. Click **Connect**.
 4. Wait for `Pico link: healthy`.
-5. Confirm firmware version, `ports: 1`, and capabilities.
-6. Open **N64 Port 1 Settings**.
+5. Confirm firmware version, `ports: 4`, and capabilities.
+6. Open the desired N64 Port Settings window.
 7. Select an input device.
 8. Bind controls or load a profile.
 9. Verify the live four-byte state.
+
+For RC2, all four port cards should be enabled after a successful HELLO handshake. If the GUI still shows only one supported port, confirm that the flashed firmware is the RC2 four-port build.
 
 Do not open the Bridge COM port in miniterm while the GUI is connected.
 
@@ -1070,7 +1172,7 @@ py -3.13 -m pytest "desktop-app\tests" -q
 Expected current result:
 
 ```text
-61 passed
+71 passed
 ```
 
 Syntax check:
@@ -1095,55 +1197,65 @@ git diff --check
 
 ## 21. Current Known Limitations
 
-- One physical N64 controller port only
-- Ports 2-4 are GUI-ready but disabled
-- Real N64 console validation has not yet occurred
+- Concurrent multi-port polling has not yet been bench validated
+- Real N64 console validation has not yet occurred for the RC2 four-port firmware
+- Current Core 1 Joybus reply servicing is blocking per port; non-blocking per-port TX may be needed if concurrent testing fails
 - Controller Pak is not implemented
 - Rumble Pak is not implemented
 - `0x02` and `0x03` are not implemented
 - No Pak SRAM bank allocation yet
 - No Pak DMA yet
-- USB game-controller path is implemented but has not been physically tested in the current lab
+- USB game-controller path is implemented but may still need physical lab validation
 - Physical keyboard device paths may change after reconnecting or changing USB ports
 - The fake console's hot-plug retry cadence is a bench policy, not a universal model of every N64 game
-- RC1 is an engineering test build, not a polished end-user installer
+- RC2 is an engineering test build, not a polished end-user installer
 
 ---
 
 ## 22. Next Steps
 
-### Step 1 - Client Real-N64 Test
+### Step 1 - Two-port concurrent bench test
 
-The client should test Port 1 on a real Nintendo 64 console.
+Before claiming full four-port operation, validate at least two physical Joybus ports at the same time.
+
+Required checks:
+
+* Connect two fake-console data lines to two Bridge Pico Joybus ports at the same time.
+* Confirm both fake consoles can reach `IDENTIFY OK: 05 00 02`.
+* Confirm both stay in `STATE CONNECTED`.
+* Confirm both show increasing poll counts.
+* Confirm both remain at `misses=0`.
+* Press mapped inputs for both ports and confirm correct independent `last_poll` values.
+* Watch for `STATE SEARCHING`, missed replies, or delayed responses.
+
+If the concurrent test passes, keep the current blocking Core 1 service architecture. If it fails, redesign the Joybus service into a non-blocking per-port TX state machine before real-N64 four-port validation.
+
+### Step 2 - Real-N64 RC2 test
+
+After concurrent bench validation, test the RC2 firmware on a real Nintendo 64.
 
 Required checks:
 
 * Confirm that the console detects the bridge as a controller.
-* Confirm that the neutral controller state is stable.
+* Confirm that neutral controller state is stable.
 * Test A, B, Z, Start, D-Pad, L, R, and all C-buttons.
 * Test analog-stick movement in all directions.
-* Confirm that there are no random or stuck inputs.
-* Confirm that the controller remains responsive during continuous gameplay.
+* Confirm there are no random or stuck inputs.
+* Confirm controller remains responsive during continuous gameplay.
 * Test GUI disconnect and reconnect behavior.
-* Test the bridge with multiple games, if available.
-* Capture the Joybus line with a logic analyzer if the console does not detect the controller or if any input behaves incorrectly.
-* Record the game name, console model, observed behavior, and any captured timing information.
+* Test multiple games, if available.
+* Capture Joybus lines with a logic analyzer if detection or input behavior fails.
 
-The current RC1 build has been validated using the response-aware fake console and logic analyzer, but the real Nintendo 64 remains the final validation gate.
+### Step 3 - After timing validation
 
-### Step 2 - After Real-Console Pass
-
-After Port 1 is accepted and works correctly on a real Nintendo 64, continue with:
+After concurrent bench and real-console validation, continue with:
 
 1. Controller Pak support
 2. Rumble Pak support
 3. Controller Pak address CRC and data CRC
 4. Pak RAM, dirty tracking, DMA, and desktop persistence
-5. Actual physical Ports 2-4
-6. Four-port concurrency and cross-port isolation testing
-7. Final production packaging and client release
-
-This order prevents an unverified timing design from being duplicated across four physical ports before a real Nintendo 64 accepts Port 1.
+5. Cross-port isolation testing
+6. Final production packaging and client release
 
 ---
 
@@ -1153,7 +1265,9 @@ This order prevents an unverified timing design from being duplicated across fou
 
 - Spec-aligned binary USB input transport
 - Bidirectional HELLO, HEARTBEAT, and ERROR protocol
-- One-port reactive Joybus controller
+- Four-port firmware reporting through `port_count = 4`
+- Four physical Joybus data-line bindings
+- Individual bench validation for Ports 1-4
 - Core 0 / Core 1 split
 - Core 1 real-time hardening
 - Host watchdog
@@ -1163,22 +1277,23 @@ This order prevents an unverified timing design from being duplicated across fou
 - Two-keyboard isolation
 - Response-aware hot-plug fake console
 - Logic-analyzer validation
-- 61 automated tests
+- 71 automated desktop tests
 
-### Awaiting external validation
+### Awaiting validation
 
+- Concurrent two-port / four-port bench timing validation
 - Real Nintendo 64 detection and gameplay test
 
-### Deferred until after real-console approval
+### Deferred
 
 - Controller Pak
 - Rumble Pak
 - Pak DMA and SRAM-bank design
-- Physical Ports 2-4
+- Final installer / packaged executable
 
 ### Current engineering recommendation
 
-Preserve the proven one-port two-state-machine PIO implementation for the client test. Do not rewrite the timing-critical PIO or activate four physical ports before the real console validates the current controller behavior.
+Keep the current RC2 four-port commit because all four physical data lines passed individual bench validation. Do not claim full four-port timing compatibility until concurrent multi-port bench testing passes. If concurrent testing exposes missed replies or delayed responses, redesign the Core 1 Joybus service as a non-blocking per-port TX state machine before real-N64 four-port validation.
 
 ---
 
@@ -1196,6 +1311,6 @@ This README explains the implemented state and development history. If the speci
 
 ## 25. License and Distribution
 
-No public license has been defined in the repository at the time of RC1.
+No public license has been defined in the repository at the time of RC2.
 
 Treat the source code, firmware, captures, and documentation as project/client material unless the repository owner explicitly adds a license and distribution policy.
