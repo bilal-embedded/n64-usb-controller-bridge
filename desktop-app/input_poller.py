@@ -37,28 +37,39 @@ class InputPoller:
         }
 
     def snapshot(self):
-        pygame.event.pump()
         snapshot = {"joy": {}}
 
+        if not pygame.get_init() or not pygame.joystick.get_init():
+            return snapshot
+
+        try:
+            pygame.event.pump()
+        except pygame.error:
+            return snapshot
+
         for index, joystick in self.sticks.items():
-            snapshot["joy"][index] = {
-                "buttons": [
-                    joystick.get_button(button)
-                    for button in range(joystick.get_numbuttons())
-                ],
-                "axes": [
-                    joystick.get_axis(axis)
-                    for axis in range(joystick.get_numaxes())
-                ],
-                "hats": [
-                    joystick.get_hat(hat)
-                    for hat in range(joystick.get_numhats())
-                ],
-            }
+            try:
+                snapshot["joy"][index] = {
+                    "buttons": [
+                        joystick.get_button(button)
+                        for button in range(joystick.get_numbuttons())
+                    ],
+                    "axes": [
+                        joystick.get_axis(axis)
+                        for axis in range(joystick.get_numaxes())
+                    ],
+                    "hats": [
+                        joystick.get_hat(hat)
+                        for hat in range(joystick.get_numhats())
+                    ],
+                }
+            except pygame.error:
+                continue
 
         return snapshot
 
     def close(self):
+        self.sticks = {}
         pygame.joystick.quit()
         pygame.quit()
 
