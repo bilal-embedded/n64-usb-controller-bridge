@@ -814,90 +814,90 @@ static bool send_joybus_reply(
     return true;
 }
 
+static void service_joybus_port(uint port_index) {
+    const joybus_port_runtime_t *runtime =
+        &joybus_runtime[port_index];
+
+    while (!pio_sm_is_rx_fifo_empty(runtime->rx_pio, runtime->rx_sm)) {
+        uint32_t raw = pio_sm_get(runtime->rx_pio, runtime->rx_sm);
+        uint8_t cmd = (uint8_t)(raw & 0xFFu);
+        jb_cmd_total++;
+
+        if (cmd == 0x00u || cmd == 0xFFu) {
+            if (cmd == 0x00u) {
+                jb_cmd_00++;
+            } else {
+                jb_cmd_ff++;
+            }
+
+            uint32_t meta = shared_state[port_index].meta_word;
+            bool connected = ((meta >> 24) & 1u) != 0u;
+
+            if (!connected) {
+                jb_disconnected++;
+                continue;
+            }
+
+            bool sent = send_joybus_reply(
+                runtime->tx_pio,
+                runtime->tx_sm,
+                runtime->rx_pio,
+                runtime->rx_sm,
+                runtime->rx_offset,
+                &runtime->rx_config,
+                24u,
+                build_identity_reply_word(meta)
+            );
+
+            if (sent) {
+                jb_reply_identity++;
+            } else {
+                jb_tx_timeout++;
+            }
+            continue;
+        }
+
+        if (cmd == 0x01u) {
+            jb_cmd_01++;
+
+            uint32_t meta = shared_state[port_index].meta_word;
+            bool connected = ((meta >> 24) & 1u) != 0u;
+
+            if (!connected) {
+                jb_disconnected++;
+                continue;
+            }
+
+            uint32_t poll_word = shared_state[port_index].poll_word;
+            bool sent = send_joybus_reply(
+                runtime->tx_pio,
+                runtime->tx_sm,
+                runtime->rx_pio,
+                runtime->rx_sm,
+                runtime->rx_offset,
+                &runtime->rx_config,
+                32u,
+                poll_word
+            );
+
+            if (sent) {
+                jb_reply_poll++;
+            } else {
+                jb_tx_timeout++;
+            }
+            continue;
+        }
+
+        jb_unsupported++;
+    }
+}
+
 static void core1_joybus_service(void) {
     // Core 1 is a deterministic bare-poll service core.
     irq_set_mask_enabled(0xFFFFFFFFu, false);
 
-    const joybus_port_runtime_t *runtime =
-        &joybus_runtime[RC1_JOYBUS_PORT_INDEX];
-
     while (true) {
-        while (!pio_sm_is_rx_fifo_empty(runtime->rx_pio, runtime->rx_sm)) {
-            uint32_t raw = pio_sm_get(runtime->rx_pio, runtime->rx_sm);
-            uint8_t cmd = (uint8_t)(raw & 0xFFu);
-            jb_cmd_total++;
-
-            if (cmd == 0x00u || cmd == 0xFFu) {
-                if (cmd == 0x00u) {
-                    jb_cmd_00++;
-                } else {
-                    jb_cmd_ff++;
-                }
-
-                uint32_t meta =
-                    shared_state[RC1_JOYBUS_PORT_INDEX].meta_word;
-                bool connected = ((meta >> 24) & 1u) != 0u;
-
-                if (!connected) {
-                    jb_disconnected++;
-                    continue;
-                }
-
-                bool sent = send_joybus_reply(
-                    runtime->tx_pio,
-                    runtime->tx_sm,
-                    runtime->rx_pio,
-                    runtime->rx_sm,
-                    runtime->rx_offset,
-                    &runtime->rx_config,
-                    24u,
-                    build_identity_reply_word(meta)
-                );
-
-                if (sent) {
-                    jb_reply_identity++;
-                } else {
-                    jb_tx_timeout++;
-                }
-                continue;
-            }
-
-            if (cmd == 0x01u) {
-                jb_cmd_01++;
-
-                uint32_t meta =
-                    shared_state[RC1_JOYBUS_PORT_INDEX].meta_word;
-                bool connected = ((meta >> 24) & 1u) != 0u;
-
-                if (!connected) {
-                    jb_disconnected++;
-                    continue;
-                }
-
-                uint32_t poll_word =
-                    shared_state[RC1_JOYBUS_PORT_INDEX].poll_word;
-                bool sent = send_joybus_reply(
-                    runtime->tx_pio,
-                    runtime->tx_sm,
-                    runtime->rx_pio,
-                    runtime->rx_sm,
-                    runtime->rx_offset,
-                    &runtime->rx_config,
-                    32u,
-                    poll_word
-                );
-
-                if (sent) {
-                    jb_reply_poll++;
-                } else {
-                    jb_tx_timeout++;
-                }
-                continue;
-            }
-
-            jb_unsupported++;
-        }
-
+        service_joybus_port(RC1_JOYBUS_PORT_INDEX);
         tight_loop_contents();
     }
 }
