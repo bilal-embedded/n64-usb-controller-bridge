@@ -53,6 +53,15 @@ typedef struct {
     uint data_pin;
 } joybus_port_binding_t;
 
+typedef struct {
+    PIO tx_pio;
+    uint tx_sm;
+    PIO rx_pio;
+    uint rx_sm;
+    uint rx_offset;
+    pio_sm_config rx_config;
+} joybus_port_runtime_t;
+
 static const joybus_port_binding_t JOYBUS_PORT_BINDINGS[4] = {
     {pio0, 0u, pio0, 1u, PORT1_DATA_PIN},
     {pio0, 2u, pio0, 3u, PORT2_DATA_PIN},
@@ -154,12 +163,7 @@ static shared_port_state_t shared_state[4] __attribute__((aligned(4)));
 static uint32_t host_last_update_us[4];
 static uint32_t host_watchdog_disconnects[4];
 
-static PIO g_tx_pio;
-static uint g_tx_sm;
-static PIO g_rx_pio;
-static uint g_rx_sm;
-static uint g_rx_offset;
-static pio_sm_config g_rx_c;
+static joybus_port_runtime_t joybus_runtime[4];
 
 static uint8_t rx_stream[RX_STREAM_CAPACITY];
 static uint rx_stream_len = 0;
@@ -814,9 +818,12 @@ static void core1_joybus_service(void) {
     // Core 1 is a deterministic bare-poll service core.
     irq_set_mask_enabled(0xFFFFFFFFu, false);
 
+    const joybus_port_runtime_t *runtime =
+        &joybus_runtime[RC1_JOYBUS_PORT_INDEX];
+
     while (true) {
-        while (!pio_sm_is_rx_fifo_empty(g_rx_pio, g_rx_sm)) {
-            uint32_t raw = pio_sm_get(g_rx_pio, g_rx_sm);
+        while (!pio_sm_is_rx_fifo_empty(runtime->rx_pio, runtime->rx_sm)) {
+            uint32_t raw = pio_sm_get(runtime->rx_pio, runtime->rx_sm);
             uint8_t cmd = (uint8_t)(raw & 0xFFu);
             jb_cmd_total++;
 
@@ -837,12 +844,12 @@ static void core1_joybus_service(void) {
                 }
 
                 bool sent = send_joybus_reply(
-                    g_tx_pio,
-                    g_tx_sm,
-                    g_rx_pio,
-                    g_rx_sm,
-                    g_rx_offset,
-                    &g_rx_c,
+                    runtime->tx_pio,
+                    runtime->tx_sm,
+                    runtime->rx_pio,
+                    runtime->rx_sm,
+                    runtime->rx_offset,
+                    &runtime->rx_config,
                     24u,
                     build_identity_reply_word(meta)
                 );
@@ -870,12 +877,12 @@ static void core1_joybus_service(void) {
                 uint32_t poll_word =
                     shared_state[RC1_JOYBUS_PORT_INDEX].poll_word;
                 bool sent = send_joybus_reply(
-                    g_tx_pio,
-                    g_tx_sm,
-                    g_rx_pio,
-                    g_rx_sm,
-                    g_rx_offset,
-                    &g_rx_c,
+                    runtime->tx_pio,
+                    runtime->tx_sm,
+                    runtime->rx_pio,
+                    runtime->rx_sm,
+                    runtime->rx_offset,
+                    &runtime->rx_config,
                     32u,
                     poll_word
                 );
@@ -1011,12 +1018,12 @@ int main(void) {
         &rx_config
     );
 
-    g_tx_pio = tx_pio;
-    g_tx_sm = tx_sm;
-    g_rx_pio = rx_pio;
-    g_rx_sm = rx_sm;
-    g_rx_offset = rx_offset;
-    g_rx_c = rx_config;
+    joybus_runtime[RC1_JOYBUS_PORT_INDEX].tx_pio = tx_pio;
+    joybus_runtime[RC1_JOYBUS_PORT_INDEX].tx_sm = tx_sm;
+    joybus_runtime[RC1_JOYBUS_PORT_INDEX].rx_pio = rx_pio;
+    joybus_runtime[RC1_JOYBUS_PORT_INDEX].rx_sm = rx_sm;
+    joybus_runtime[RC1_JOYBUS_PORT_INDEX].rx_offset = rx_offset;
+    joybus_runtime[RC1_JOYBUS_PORT_INDEX].rx_config = rx_config;
 
     configure_bus_priority();
     multicore_launch_core1(core1_joybus_service);
