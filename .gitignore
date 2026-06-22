@@ -38,3 +38,7 @@ compile_commands.json
 .DS_Store
 Thumbs.db
 .idea/
+
+# Local-only delivery and patch files
+deliverables/
+tools/local-patches/
