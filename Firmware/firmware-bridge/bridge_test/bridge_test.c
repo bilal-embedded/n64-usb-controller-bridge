@@ -917,30 +917,34 @@ int main(void) {
         host_watchdog_disconnects[i] = 0u;
     }
 
-    PIO tx_pio = pio0;
-    uint tx_sm = 0u;
+    const joybus_port_binding_t *active_binding =
+        &JOYBUS_PORT_BINDINGS[RC1_JOYBUS_PORT_INDEX];
+
+    PIO tx_pio = active_binding->tx_pio;
+    uint tx_sm = active_binding->tx_sm;
+    uint data_pin = active_binding->data_pin;
     uint tx_offset =
         pio_add_program(tx_pio, &joybus_reply_console_program);
 
-    pio_gpio_init(tx_pio, DATA_PIN);
-    gpio_pull_up(DATA_PIN);
+    pio_gpio_init(tx_pio, data_pin);
+    gpio_pull_up(data_pin);
     pio_sm_set_pins_with_mask(
         tx_pio,
         tx_sm,
         0u,
-        1u << DATA_PIN
+        1u << data_pin
     );
     pio_sm_set_pindirs_with_mask(
         tx_pio,
         tx_sm,
         0u,
-        1u << DATA_PIN
+        1u << data_pin
     );
 
     pio_sm_config tx_config =
         joybus_reply_console_program_get_default_config(tx_offset);
 
-    sm_config_set_set_pins(&tx_config, DATA_PIN, 1);
+    sm_config_set_set_pins(&tx_config, data_pin, 1);
     sm_config_set_out_shift(&tx_config, false, false, 32);
     sm_config_set_clkdiv(
         &tx_config,
@@ -951,15 +955,15 @@ int main(void) {
     pio_sm_clear_fifos(tx_pio, tx_sm);
     pio_sm_set_enabled(tx_pio, tx_sm, true);
 
-    PIO rx_pio = pio0;
-    uint rx_sm = 1u;
+    PIO rx_pio = active_binding->rx_pio;
+    uint rx_sm = active_binding->rx_sm;
     uint rx_offset =
         pio_add_program(rx_pio, &joybus_cmd_rx_program);
 
     pio_sm_config rx_config =
         joybus_cmd_rx_program_get_default_config(rx_offset);
 
-    sm_config_set_in_pins(&rx_config, DATA_PIN);
+    sm_config_set_in_pins(&rx_config, data_pin);
     sm_config_set_in_shift(&rx_config, false, false, 32);
     sm_config_set_clkdiv(
         &rx_config,
@@ -969,7 +973,7 @@ int main(void) {
     pio_sm_set_consecutive_pindirs(
         rx_pio,
         rx_sm,
-        DATA_PIN,
+        data_pin,
         1,
         false
     );
