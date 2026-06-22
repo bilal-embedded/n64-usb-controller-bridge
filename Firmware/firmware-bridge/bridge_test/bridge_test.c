@@ -739,6 +739,18 @@ static uint32_t build_identity_reply_word(uint32_t meta_word) {
            ((uint32_t)status << 8);
 }
 
+static void rearm_rx_sm(
+    PIO rx_pio,
+    uint rx_sm,
+    uint rx_offset
+) {
+    pio_sm_clear_fifos(rx_pio, rx_sm);
+    pio_sm_restart(rx_pio, rx_sm);
+    pio_sm_clkdiv_restart(rx_pio, rx_sm);
+    pio_sm_exec(rx_pio, rx_sm, pio_encode_jmp(rx_offset));
+    pio_sm_set_enabled(rx_pio, rx_sm, true);
+}
+
 static bool send_joybus_reply(
     PIO tx_pio,
     uint tx_sm,
@@ -749,6 +761,8 @@ static bool send_joybus_reply(
     uint bit_count,
     uint32_t reply_word
 ) {
+    (void)rx_config;
+
     pio_sm_set_enabled(rx_pio, rx_sm, false);
     pio_sm_clear_fifos(rx_pio, rx_sm);
     pio_interrupt_clear(tx_pio, 0);
@@ -761,16 +775,14 @@ static bool send_joybus_reply(
 
     while (!pio_interrupt_get(tx_pio, 0)) {
         if (time_reached(deadline)) {
-            pio_sm_init(rx_pio, rx_sm, rx_offset, rx_config);
-            pio_sm_set_enabled(rx_pio, rx_sm, true);
+            rearm_rx_sm(rx_pio, rx_sm, rx_offset);
             return false;
         }
         tight_loop_contents();
     }
 
     pio_interrupt_clear(tx_pio, 0);
-    pio_sm_init(rx_pio, rx_sm, rx_offset, rx_config);
-    pio_sm_set_enabled(rx_pio, rx_sm, true);
+    rearm_rx_sm(rx_pio, rx_sm, rx_offset);
     return true;
 }
 
