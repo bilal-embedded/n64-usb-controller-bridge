@@ -73,11 +73,13 @@ class MappingModel:
         device_id="combined-keyboard",
         enabled=True,
         accessory_mode=0,
+        pak_file_path="",
     ):
         self.port_id = int(port_id)
         self.device_id = str(device_id)
         self.enabled = bool(enabled)
         self.accessory_mode = int(accessory_mode)
+        self.pak_file_path = str(pak_file_path or "")
         self.bindings = {}
 
     @staticmethod
@@ -184,6 +186,7 @@ class MappingModel:
                     "device_id": self.device_id,
                     "enabled": self.enabled,
                     "accessory_mode": self.accessory_mode,
+                    "pak_file_path": self.pak_file_path,
                     "bindings": self._serializable_bindings(),
                 },
                 file,
@@ -210,6 +213,10 @@ class MappingModel:
             )
             self.accessory_mode = int(
                 data.get("accessory_mode", self.accessory_mode)
+            )
+            self.pak_file_path = str(
+                data.get("pak_file_path", self.pak_file_path)
+                or ""
             )
 
     @staticmethod

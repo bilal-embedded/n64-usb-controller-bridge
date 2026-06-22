@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -118,13 +119,62 @@ class PortSettingsDialog(QDialog):
         option_row.addWidget(QLabel("Accessory:"))
         self.accessory_box = QComboBox()
         self.accessory_box.addItem(
-            "None (Controller Pak/Rumble deferred)",
+            "None",
             ACC_NONE,
         )
+        self.accessory_box.addItem(
+            "Controller Pak (firmware support pending)",
+            1,
+        )
+        accessory_index = self.accessory_box.findData(
+            self.model.accessory_mode
+        )
+        if accessory_index >= 0:
+            self.accessory_box.setCurrentIndex(accessory_index)
         self.accessory_box.setEnabled(False)
         option_row.addWidget(self.accessory_box)
         option_row.addStretch()
         layout.addLayout(option_row)
+
+        self.pak_group = QGroupBox(
+            "Controller Pak save file (RC2 placeholder)"
+        )
+        pak_layout = QVBoxLayout(self.pak_group)
+
+        pak_row = QHBoxLayout()
+        pak_row.addWidget(QLabel("Pak save file:"))
+
+        self.pak_path_edit = QLineEdit(self.model.pak_file_path)
+        self.pak_path_edit.setPlaceholderText(
+            "Select a .mpk file later when Controller Pak firmware is enabled"
+        )
+        self.pak_path_edit.textChanged.connect(
+            self._pak_path_changed
+        )
+        pak_row.addWidget(self.pak_path_edit, 1)
+
+        self.pak_browse_button = QPushButton("Browse")
+        self.pak_browse_button.clicked.connect(
+            self.browse_pak_file
+        )
+        pak_row.addWidget(self.pak_browse_button)
+
+        self.pak_clear_button = QPushButton("Clear")
+        self.pak_clear_button.clicked.connect(
+            self.clear_pak_file
+        )
+        pak_row.addWidget(self.pak_clear_button)
+
+        pak_layout.addLayout(pak_row)
+
+        self.pak_status_label = QLabel(
+            "Pak status: not mounted "
+            "(firmware support pending)"
+        )
+        self.pak_status_label.setWordWrap(True)
+        pak_layout.addWidget(self.pak_status_label)
+
+        layout.addWidget(self.pak_group)
 
         self.table = QTableWidget(len(ALL_TARGETS), 4)
         self.table.setHorizontalHeaderLabels(
@@ -216,6 +266,7 @@ class PortSettingsDialog(QDialog):
         self.device_box.setEnabled(supported)
         self.table.setEnabled(supported)
         self.rescan_button.setEnabled(supported)
+        self.pak_group.setEnabled(supported)
 
     def refresh_devices(self):
         selected = self.model.device_id
@@ -248,6 +299,43 @@ class PortSettingsDialog(QDialog):
             self.table.item(row, 1).setText(
                 self.model.binding_text(target)
             )
+
+    def _pak_path_changed(self, text):
+        self.model.pak_file_path = str(text or "").strip()
+        self.main_window.update_port_cards()
+
+    def refresh_pak_controls(self):
+        self.pak_path_edit.blockSignals(True)
+        self.pak_path_edit.setText(self.model.pak_file_path)
+        self.pak_path_edit.blockSignals(False)
+
+        if self.model.pak_file_path:
+            self.pak_status_label.setText(
+                "Pak status: save file selected; firmware support pending"
+            )
+        else:
+            self.pak_status_label.setText(
+                "Pak status: not mounted (firmware support pending)"
+            )
+
+    def browse_pak_file(self):
+        path, _filter = QFileDialog.getOpenFileName(
+            self,
+            "Select Controller Pak save file",
+            "profiles/",
+            "Controller Pak saves (*.mpk);;All files (*)",
+        )
+        if path:
+            self.model.pak_file_path = path
+            self.refresh_pak_controls()
+            self.clear_binding_status(f"Selected Pak file: {path}")
+            self.main_window.update_port_cards()
+
+    def clear_pak_file(self):
+        self.model.pak_file_path = ""
+        self.refresh_pak_controls()
+        self.clear_binding_status("Controller Pak file cleared")
+        self.main_window.update_port_cards()
 
     def _device_changed(self, index):
         device_id = self.device_box.itemData(index)
@@ -347,8 +435,16 @@ class PortSettingsDialog(QDialog):
 
         self.model.load(path)
         self.enabled_checkbox.setChecked(self.model.enabled)
+
+        accessory_index = self.accessory_box.findData(
+            self.model.accessory_mode
+        )
+        if accessory_index >= 0:
+            self.accessory_box.setCurrentIndex(accessory_index)
+
         self.refresh_devices()
         self.refresh_binding_table()
+        self.refresh_pak_controls()
         self.clear_binding_status(f"Loaded {path}")
         self.main_window.update_port_cards()
 

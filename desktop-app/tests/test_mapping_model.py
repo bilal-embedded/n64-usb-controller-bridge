@@ -193,3 +193,37 @@ def test_clear_single_binding_leaves_other_targets():
 
     assert "A" not in model.bindings
     assert model.bindings["B"] == ["kb:66"]
+
+
+def test_profile_save_and_load_preserves_controller_pak_file_path(tmp_path):
+    profile_path = tmp_path / "profile-with-pak.json"
+    pak_path = tmp_path / "port1.mpk"
+
+    saved = MappingModel(
+        device_id="joy0",
+        accessory_mode=1,
+        pak_file_path=str(pak_path),
+    )
+    saved.add_binding("A", "joy0:btn0")
+    saved.save(profile_path)
+
+    loaded = MappingModel()
+    loaded.load(profile_path)
+
+    assert loaded.device_id == "joy0"
+    assert loaded.accessory_mode == 1
+    assert loaded.pak_file_path == str(pak_path)
+    assert loaded.bindings == {"A": ["joy0:btn0"]}
+
+
+def test_legacy_profile_defaults_to_no_controller_pak_file(tmp_path):
+    profile_path = tmp_path / "legacy.json"
+    profile_path.write_text(
+        '{"version": 1, "bindings": {"A": "kb:65"}}',
+        encoding="utf-8",
+    )
+
+    loaded = MappingModel()
+    loaded.load(profile_path)
+
+    assert loaded.pak_file_path == ""

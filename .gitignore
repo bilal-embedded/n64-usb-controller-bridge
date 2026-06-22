@@ -42,3 +42,4 @@ Thumbs.db
 # Local-only delivery and patch files
 deliverables/
 tools/local-patches/
+*.mpk
