@@ -895,6 +895,79 @@ static void core1_joybus_service(void) {
     }
 }
 
+static void init_joybus_port(
+    const joybus_port_binding_t *binding,
+    uint tx_offset,
+    uint rx_offset,
+    pio_sm_config *rx_config_out
+) {
+    uint data_pin = binding->data_pin;
+
+    pio_gpio_init(binding->tx_pio, data_pin);
+    gpio_pull_up(data_pin);
+
+    pio_sm_set_pins_with_mask(
+        binding->tx_pio,
+        binding->tx_sm,
+        0u,
+        1u << data_pin
+    );
+    pio_sm_set_pindirs_with_mask(
+        binding->tx_pio,
+        binding->tx_sm,
+        0u,
+        1u << data_pin
+    );
+
+    pio_sm_config tx_config =
+        joybus_reply_console_program_get_default_config(tx_offset);
+
+    sm_config_set_set_pins(&tx_config, data_pin, 1);
+    sm_config_set_out_shift(&tx_config, false, false, 32);
+    sm_config_set_clkdiv(
+        &tx_config,
+        (float)clock_get_hz(clk_sys) / 8000000.0f
+    );
+
+    pio_sm_init(
+        binding->tx_pio,
+        binding->tx_sm,
+        tx_offset,
+        &tx_config
+    );
+    pio_sm_clear_fifos(binding->tx_pio, binding->tx_sm);
+    pio_sm_set_enabled(binding->tx_pio, binding->tx_sm, true);
+
+    pio_sm_config rx_config =
+        joybus_cmd_rx_program_get_default_config(rx_offset);
+
+    sm_config_set_in_pins(&rx_config, data_pin);
+    sm_config_set_in_shift(&rx_config, false, false, 32);
+    sm_config_set_clkdiv(
+        &rx_config,
+        (float)clock_get_hz(clk_sys) / 8000000.0f
+    );
+
+    pio_sm_set_consecutive_pindirs(
+        binding->rx_pio,
+        binding->rx_sm,
+        data_pin,
+        1,
+        false
+    );
+
+    pio_sm_init(
+        binding->rx_pio,
+        binding->rx_sm,
+        rx_offset,
+        &rx_config
+    );
+    pio_sm_clear_fifos(binding->rx_pio, binding->rx_sm);
+    pio_sm_set_enabled(binding->rx_pio, binding->rx_sm, true);
+
+    *rx_config_out = rx_config;
+}
+
 static void configure_bus_priority(void) {
     // PROC0 remains low. PROC1 is elevated for Joybus timing.
     bus_ctrl_hw->priority = BUSCTRL_BUS_PRIORITY_PROC1_BITS;
@@ -922,65 +995,21 @@ int main(void) {
 
     PIO tx_pio = active_binding->tx_pio;
     uint tx_sm = active_binding->tx_sm;
-    uint data_pin = active_binding->data_pin;
-    uint tx_offset =
-        pio_add_program(tx_pio, &joybus_reply_console_program);
-
-    pio_gpio_init(tx_pio, data_pin);
-    gpio_pull_up(data_pin);
-    pio_sm_set_pins_with_mask(
-        tx_pio,
-        tx_sm,
-        0u,
-        1u << data_pin
-    );
-    pio_sm_set_pindirs_with_mask(
-        tx_pio,
-        tx_sm,
-        0u,
-        1u << data_pin
-    );
-
-    pio_sm_config tx_config =
-        joybus_reply_console_program_get_default_config(tx_offset);
-
-    sm_config_set_set_pins(&tx_config, data_pin, 1);
-    sm_config_set_out_shift(&tx_config, false, false, 32);
-    sm_config_set_clkdiv(
-        &tx_config,
-        (float)clock_get_hz(clk_sys) / 8000000.0f
-    );
-
-    pio_sm_init(tx_pio, tx_sm, tx_offset, &tx_config);
-    pio_sm_clear_fifos(tx_pio, tx_sm);
-    pio_sm_set_enabled(tx_pio, tx_sm, true);
-
     PIO rx_pio = active_binding->rx_pio;
     uint rx_sm = active_binding->rx_sm;
+
+    uint tx_offset =
+        pio_add_program(tx_pio, &joybus_reply_console_program);
     uint rx_offset =
         pio_add_program(rx_pio, &joybus_cmd_rx_program);
 
-    pio_sm_config rx_config =
-        joybus_cmd_rx_program_get_default_config(rx_offset);
-
-    sm_config_set_in_pins(&rx_config, data_pin);
-    sm_config_set_in_shift(&rx_config, false, false, 32);
-    sm_config_set_clkdiv(
-        &rx_config,
-        (float)clock_get_hz(clk_sys) / 8000000.0f
+    pio_sm_config rx_config;
+    init_joybus_port(
+        active_binding,
+        tx_offset,
+        rx_offset,
+        &rx_config
     );
-
-    pio_sm_set_consecutive_pindirs(
-        rx_pio,
-        rx_sm,
-        data_pin,
-        1,
-        false
-    );
-
-    pio_sm_init(rx_pio, rx_sm, rx_offset, &rx_config);
-    pio_sm_clear_fifos(rx_pio, rx_sm);
-    pio_sm_set_enabled(rx_pio, rx_sm, true);
 
     g_tx_pio = tx_pio;
     g_tx_sm = tx_sm;
