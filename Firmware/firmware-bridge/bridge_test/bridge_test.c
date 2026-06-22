@@ -1005,10 +1005,19 @@ int main(void) {
     PIO rx_pio = active_binding->rx_pio;
     uint rx_sm = active_binding->rx_sm;
 
+    uint tx_offset_pio0 =
+        pio_add_program(pio0, &joybus_reply_console_program);
+    uint rx_offset_pio0 =
+        pio_add_program(pio0, &joybus_cmd_rx_program);
+    uint tx_offset_pio1 =
+        pio_add_program(pio1, &joybus_reply_console_program);
+    uint rx_offset_pio1 =
+        pio_add_program(pio1, &joybus_cmd_rx_program);
+
     uint tx_offset =
-        pio_add_program(tx_pio, &joybus_reply_console_program);
+        active_binding->tx_pio == pio0 ? tx_offset_pio0 : tx_offset_pio1;
     uint rx_offset =
-        pio_add_program(rx_pio, &joybus_cmd_rx_program);
+        active_binding->rx_pio == pio0 ? rx_offset_pio0 : rx_offset_pio1;
 
     pio_sm_config rx_config;
     init_joybus_port(
