@@ -45,6 +45,21 @@
 
 #define DATA_PIN PORT1_DATA_PIN
 
+typedef struct {
+    PIO tx_pio;
+    uint tx_sm;
+    PIO rx_pio;
+    uint rx_sm;
+    uint data_pin;
+} joybus_port_binding_t;
+
+static const joybus_port_binding_t JOYBUS_PORT_BINDINGS[4] = {
+    {pio0, 0u, pio0, 1u, PORT1_DATA_PIN},
+    {pio0, 2u, pio0, 3u, PORT2_DATA_PIN},
+    {pio1, 0u, pio1, 1u, PORT3_DATA_PIN},
+    {pio1, 2u, pio1, 3u, PORT4_DATA_PIN},
+};
+
 #define MAGIC0 'U'
 #define MAGIC1 'P'
 #define PROTO_VERSION 0x01
@@ -66,6 +81,10 @@ _Static_assert(
 _Static_assert(
     RC1_JOYBUS_PORT_INDEX < IMPLEMENTED_PORT_COUNT,
     "RC1 Joybus port index is outside the implemented port range"
+);
+_Static_assert(
+    sizeof(JOYBUS_PORT_BINDINGS) / sizeof(JOYBUS_PORT_BINDINGS[0]) == 4u,
+    "Expected exactly four Joybus port bindings"
 );
 
 #define FW_VERSION_MAJOR 0u
