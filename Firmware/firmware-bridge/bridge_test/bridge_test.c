@@ -15,9 +15,8 @@
 //   - Explicit aligned two-word shared state and memory barriers
 //   - Existing host watchdog retained
 //
-// Ports 2-4 remain intentionally unavailable in RC1. HELLO_RESP reports
-// port_count=1 so the desktop GUI can show four port cards while enabling only
-// the physically implemented port.
+// RC2 exposes all four physical Joybus bindings. HELLO_RESP reports
+// port_count=4 so the desktop GUI can enable all four N64 port cards.
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -75,17 +74,17 @@ static const joybus_port_binding_t JOYBUS_PORT_BINDINGS[4] = {
 #define MIN_HEADER_LEN 12u
 #define CONSOLE_N64 0x01
 #define PORT_GLOBAL 0xFF
-#define IMPLEMENTED_PORT_COUNT 1u
+#define IMPLEMENTED_PORT_COUNT 4u
 
-// RC1 has exactly one physical Joybus binding.
+// RC2 has four physical Joybus bindings.
 //
-// IMPORTANT: Do not increase IMPLEMENTED_PORT_COUNT until each physical
-// Joybus RX/TX SM and GPIO has an explicit port-index binding.
+// IMPORTANT: IMPLEMENTED_PORT_COUNT must match the initialized physical
+// Joybus RX/TX SM and GPIO port-index bindings.
 #define RC1_JOYBUS_PORT_INDEX 0u
 
 _Static_assert(
-    IMPLEMENTED_PORT_COUNT == 1u,
-    "Add per-port Joybus SM/GPIO bindings before enabling multiple ports"
+    IMPLEMENTED_PORT_COUNT == 4u,
+    "RC2 expects all four Joybus ports to be implemented"
 );
 _Static_assert(
     RC1_JOYBUS_PORT_INDEX < IMPLEMENTED_PORT_COUNT,
