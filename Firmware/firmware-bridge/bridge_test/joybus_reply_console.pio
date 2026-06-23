@@ -44,5 +44,5 @@ bit_done:
     set pindirs, 0          ; release bus HIGH
 
     ; Signal CPU that the complete reply has finished.
-    irq 0
+    irq 0 rel
 .wrap

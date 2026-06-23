@@ -792,7 +792,7 @@ static bool send_joybus_reply(
 
     pio_sm_set_enabled(rx_pio, rx_sm, false);
     pio_sm_clear_fifos(rx_pio, rx_sm);
-    pio_interrupt_clear(tx_pio, 0);
+    pio_interrupt_clear(tx_pio, tx_sm);
 
     uint32_t count_word = (uint32_t)(bit_count - 1u) << 27;
     pio_sm_put_blocking(tx_pio, tx_sm, count_word);
@@ -800,7 +800,7 @@ static bool send_joybus_reply(
 
     absolute_time_t deadline = make_timeout_time_us(500);
 
-    while (!pio_interrupt_get(tx_pio, 0)) {
+    while (!pio_interrupt_get(tx_pio, tx_sm)) {
         if (time_reached(deadline)) {
             rearm_rx_sm(rx_pio, rx_sm, rx_offset);
             return false;
@@ -808,7 +808,7 @@ static bool send_joybus_reply(
         tight_loop_contents();
     }
 
-    pio_interrupt_clear(tx_pio, 0);
+    pio_interrupt_clear(tx_pio, tx_sm);
     rearm_rx_sm(rx_pio, rx_sm, rx_offset);
     return true;
 }
