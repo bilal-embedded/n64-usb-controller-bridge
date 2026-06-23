@@ -807,6 +807,11 @@ static void finish_joybus_reply(
     }
 
     pio_interrupt_clear(runtime->tx_pio, runtime->tx_sm);
+
+    // Safety: if a TX timeout ever happens, do not leave stale reply
+    // words in the TX FIFO before the next Joybus command on this port.
+    pio_sm_clear_fifos(runtime->tx_pio, runtime->tx_sm);
+
     rearm_rx_sm(runtime->rx_pio, runtime->rx_sm, runtime->rx_offset);
 
     runtime->reply_kind = JOYBUS_REPLY_NONE;
@@ -876,6 +881,7 @@ static void service_joybus_port(uint port_index) {
         }
 
         uint32_t meta = shared_state[port_index].meta_word;
+        __dmb();
         bool connected = ((meta >> 24) & 1u) != 0u;
 
         if (!connected) {
@@ -903,6 +909,9 @@ static void service_joybus_port(uint port_index) {
             return;
         }
 
+        // Pair with publish_port_state(): Core 0 publishes poll_word
+        // before meta_word, then Core 1 reads meta_word before poll_word.
+        __dmb();
         uint32_t poll_word = shared_state[port_index].poll_word;
 
         start_joybus_reply(
@@ -922,7 +931,7 @@ static void core1_joybus_service(void) {
     irq_set_mask_enabled(0xFFFFFFFFu, false);
 
     while (true) {
-        for (uint port_index = 0; port_index < 4u; port_index++) {
+        for (uint port_index = 0; port_index < IMPLEMENTED_PORT_COUNT; port_index++) {
             service_joybus_port(port_index);
         }
 
@@ -1017,7 +1026,7 @@ int main(void) {
     stdio_init_all();
     stdio_set_translate_crlf(&stdio_usb, false);
 
-    for (uint i = 0; i < 4u; i++) {
+    for (uint i = 0; i < IMPLEMENTED_PORT_COUNT; i++) {
         shared_state[i].poll_word = 0u;
         shared_state[i].meta_word =
             build_meta_word(false, ACC_NONE);
@@ -1034,7 +1043,7 @@ int main(void) {
     uint rx_offset_pio1 =
         pio_add_program(pio1, &joybus_cmd_rx_program);
 
-    for (uint port_index = 0; port_index < 4u; port_index++) {
+    for (uint port_index = 0; port_index < IMPLEMENTED_PORT_COUNT; port_index++) {
         const joybus_port_binding_t *binding =
             &JOYBUS_PORT_BINDINGS[port_index];
 
