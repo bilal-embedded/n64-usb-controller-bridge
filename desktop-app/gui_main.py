@@ -70,6 +70,7 @@ class PortRuntime:
     card_status: Optional[QLabel] = None
     card_device: Optional[QLabel] = None
     card_state: Optional[QLabel] = None
+    card_enabled: Optional[QCheckBox] = None
 
 
 class PortSettingsDialog(QDialog):
@@ -388,8 +389,10 @@ class PortSettingsDialog(QDialog):
         self.main_window.update_port_cards()
 
     def _enabled_changed(self, enabled):
-        self.model.enabled = bool(enabled)
-        self.main_window.update_port_cards()
+        self.main_window.set_port_enabled(
+            self.runtime.port_id,
+            bool(enabled),
+        )
 
     def set_live_state(self, state):
         buttons0, buttons1, stick_x, stick_y = state
@@ -458,13 +461,18 @@ class PortSettingsDialog(QDialog):
         self.refresh_binding_table()
         self.clear_binding_status("All mappings cleared")
 
+    def closeEvent(self, event):
+        if self.runtime.settings_dialog is self:
+            self.runtime.settings_dialog = None
+        super().closeEvent(event)
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
 
         self.setWindowTitle(
-            "N64 USB Controller Bridge - RC2"
+            "N64 USB Controller Bridge"
         )
         self.resize(900, 660)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -486,7 +494,7 @@ class MainWindow(QMainWindow):
                 port_id=port_id,
                 model=MappingModel(
                     port_id=port_id,
-                    enabled=(port_id == 0),
+                    enabled=False,
                 ),
             )
             for port_id in range(4)
@@ -559,6 +567,12 @@ class MainWindow(QMainWindow):
                 "State: 00 00 00 00"
             )
 
+            runtime.card_enabled = QCheckBox("Enable this port")
+            runtime.card_enabled.toggled.connect(
+                lambda checked=False, pid=port_id:
+                self.set_port_enabled(pid, checked)
+            )
+
             open_button = QPushButton("Open Port Settings")
             open_button.clicked.connect(
                 lambda _checked=False, pid=port_id:
@@ -568,6 +582,7 @@ class MainWindow(QMainWindow):
             card_layout.addWidget(runtime.card_status)
             card_layout.addWidget(runtime.card_device)
             card_layout.addWidget(runtime.card_state)
+            card_layout.addWidget(runtime.card_enabled)
             card_layout.addWidget(open_button)
 
             port_grid.addWidget(
@@ -578,14 +593,28 @@ class MainWindow(QMainWindow):
 
         layout.addLayout(port_grid)
 
+
         self.statusBar().showMessage(
             "Connect the Bridge Pico. A binary HELLO handshake "
             "will determine available ports."
         )
 
+        self.creator_label = QLabel("Developed by ChipVista")
+        self.creator_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.creator_label.setStyleSheet("padding-right: 12px;")
+        self.statusBar().addPermanentWidget(self.creator_label)
+
+        # Supervisor-approved latency test:
+        # 4 ms GUI tick ~= 250 Hz desktop update loop.
+        # This is a test-branch setting, not the default spec setting.
+        self.input_tick_interval_ms = 4
+        self._send_stats_started = time.monotonic()
+        self._send_stats_packets = 0
+        self._send_stats_errors = 0
+
         self.tick_timer = QTimer(self)
         self.tick_timer.timeout.connect(self.tick)
-        self.tick_timer.start(16)
+        self.tick_timer.start(self.input_tick_interval_ms)
 
         self.apply_port_support(0)
         self.update_device_backend_label()
@@ -714,13 +743,52 @@ class MainWindow(QMainWindow):
         self.update_port_cards()
         self.statusBar().showMessage("Input devices rescanned")
 
+    def _sync_port_enable_widgets(self, runtime):
+        wanted_enabled = bool(runtime.supported)
+        wanted_checked = (
+            bool(runtime.model.enabled)
+            if runtime.supported
+            else False
+        )
+
+        if runtime.card_enabled:
+            if runtime.card_enabled.isEnabled() != wanted_enabled:
+                runtime.card_enabled.setEnabled(wanted_enabled)
+
+            if runtime.card_enabled.isChecked() != wanted_checked:
+                runtime.card_enabled.blockSignals(True)
+                runtime.card_enabled.setChecked(wanted_checked)
+                runtime.card_enabled.blockSignals(False)
+
+        if runtime.settings_dialog:
+            checkbox = runtime.settings_dialog.enabled_checkbox
+
+            if checkbox.isEnabled() != wanted_enabled:
+                checkbox.setEnabled(wanted_enabled)
+
+            if checkbox.isChecked() != wanted_checked:
+                checkbox.blockSignals(True)
+                checkbox.setChecked(wanted_checked)
+                checkbox.blockSignals(False)
+
+    def set_port_enabled(self, port_id, enabled):
+        runtime = self.ports[port_id]
+        runtime.model.enabled = bool(enabled) if runtime.supported else False
+        self._sync_port_enable_widgets(runtime)
+        self.update_port_cards()
+
     def apply_port_support(self, port_count):
         for runtime in self.ports:
             supported = runtime.port_id < port_count
             runtime.supported = supported
 
+            if not supported:
+                runtime.model.enabled = False
+
             if runtime.settings_dialog:
                 runtime.settings_dialog.set_supported(supported)
+
+            self._sync_port_enable_widgets(runtime)
 
         self.update_port_cards()
 
@@ -867,6 +935,7 @@ class MainWindow(QMainWindow):
         try:
             link = N64Link(port)
             self.link = link
+            self._reset_send_stats()
 
             hello = link.hello_info
             self.connect_button.setText("Disconnect")
@@ -966,30 +1035,60 @@ class MainWindow(QMainWindow):
                         "Malformed ERROR packet from Pico"
                     )
 
+    def _reset_send_stats(self):
+        self._send_stats_started = time.monotonic()
+        self._send_stats_packets = 0
+        self._send_stats_errors = 0
+
+    def _update_send_stats(self):
+        now = time.monotonic()
+        elapsed = now - self._send_stats_started
+
+        if elapsed < 5.0:
+            return
+
+        packets_per_second = self._send_stats_packets / elapsed
+
+        self.statusBar().showMessage(
+            "250 Hz : "
+            f"timer={self.input_tick_interval_ms} ms, "
+            f"actual={packets_per_second:.1f} INPUT_STATE packets/s, "
+            f"errors={self._send_stats_errors}"
+        )
+
+        self._reset_send_stats()
+
     def _update_link_health(self):
         if not self.link:
             return
 
-        status = self.link.status_snapshot()
+        try:
+            status = self.link.status_snapshot()
+            if not isinstance(status, dict):
+                return
 
-        if status["healthy"]:
-            port_bits = ", ".join(
-                f"P{index + 1}=0x{value:02X}"
-                for index, value in enumerate(
-                    status["port_status"]
+            healthy = bool(status.get("healthy", False))
+            port_status = status.get("port_status", (0, 0, 0, 0))
+
+            if healthy:
+                port_bits = ", ".join(
+                    f"P{index + 1}=0x{value:02X}"
+                    for index, value in enumerate(port_status)
                 )
-            )
-            self.link_label.setText(
-                f"Pico link: healthy | {port_bits}"
-            )
-        else:
-            detail = (
-                status["reader_error"]
-                or "heartbeat response missing"
-            )
-            self.link_label.setText(
-                f"Pico link: unhealthy - {detail}"
-            )
+                self.link_label.setText(
+                    f"Pico link: healthy | {port_bits}"
+                )
+            else:
+                detail = (
+                    status.get("reader_error")
+                    or "heartbeat response missing"
+                )
+                self.link_label.setText(
+                    f"Pico link: unhealthy - {detail}"
+                )
+
+        except Exception:
+            return
 
     def tick(self):
         snapshot = self.device_manager.snapshot(
@@ -1040,11 +1139,14 @@ class MainWindow(QMainWindow):
                         stick_y,
                         runtime.model.accessory_mode,
                     )
+                    self._send_stats_packets += 1
                 except (ProtocolError, OSError, ValueError) as error:
+                    self._send_stats_errors += 1
                     self.statusBar().showMessage(
                         f"Port {runtime.port_id + 1} send error: {error}"
                     )
                 except Exception as error:
+                    self._send_stats_errors += 1
                     self.link_label.setText(
                         f"Pico link: ERROR {error}"
                     )
@@ -1055,6 +1157,7 @@ class MainWindow(QMainWindow):
 
         self._process_link_events()
         self._update_link_health()
+        self._update_send_stats()
         self.update_port_cards()
 
 
