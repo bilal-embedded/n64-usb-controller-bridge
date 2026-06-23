@@ -52,6 +52,17 @@ typedef struct {
     uint data_pin;
 } joybus_port_binding_t;
 
+typedef enum {
+    JOYBUS_PORT_LISTENING = 0,
+    JOYBUS_PORT_SENDING = 1,
+} joybus_port_service_state_t;
+
+typedef enum {
+    JOYBUS_REPLY_NONE = 0,
+    JOYBUS_REPLY_IDENTITY = 1,
+    JOYBUS_REPLY_POLL = 2,
+} joybus_reply_kind_t;
+
 typedef struct {
     PIO tx_pio;
     uint tx_sm;
@@ -59,6 +70,9 @@ typedef struct {
     uint rx_sm;
     uint rx_offset;
     pio_sm_config rx_config;
+    joybus_port_service_state_t service_state;
+    joybus_reply_kind_t reply_kind;
+    absolute_time_t tx_deadline;
 } joybus_port_runtime_t;
 
 static const joybus_port_binding_t JOYBUS_PORT_BINDINGS[4] = {
@@ -778,117 +792,129 @@ static void rearm_rx_sm(
     pio_sm_set_enabled(rx_pio, rx_sm, true);
 }
 
-static bool send_joybus_reply(
-    PIO tx_pio,
-    uint tx_sm,
-    PIO rx_pio,
-    uint rx_sm,
-    uint rx_offset,
-    const pio_sm_config *rx_config,
-    uint bit_count,
-    uint32_t reply_word
+static void finish_joybus_reply(
+    joybus_port_runtime_t *runtime,
+    bool success
 ) {
-    (void)rx_config;
-
-    pio_sm_set_enabled(rx_pio, rx_sm, false);
-    pio_sm_clear_fifos(rx_pio, rx_sm);
-    pio_interrupt_clear(tx_pio, tx_sm);
-
-    uint32_t count_word = (uint32_t)(bit_count - 1u) << 27;
-    pio_sm_put_blocking(tx_pio, tx_sm, count_word);
-    pio_sm_put_blocking(tx_pio, tx_sm, reply_word);
-
-    absolute_time_t deadline = make_timeout_time_us(500);
-
-    while (!pio_interrupt_get(tx_pio, tx_sm)) {
-        if (time_reached(deadline)) {
-            rearm_rx_sm(rx_pio, rx_sm, rx_offset);
-            return false;
+    if (success) {
+        if (runtime->reply_kind == JOYBUS_REPLY_IDENTITY) {
+            jb_reply_identity++;
+        } else if (runtime->reply_kind == JOYBUS_REPLY_POLL) {
+            jb_reply_poll++;
         }
-        tight_loop_contents();
+    } else {
+        jb_tx_timeout++;
     }
 
-    pio_interrupt_clear(tx_pio, tx_sm);
-    rearm_rx_sm(rx_pio, rx_sm, rx_offset);
-    return true;
+    pio_interrupt_clear(runtime->tx_pio, runtime->tx_sm);
+    rearm_rx_sm(runtime->rx_pio, runtime->rx_sm, runtime->rx_offset);
+
+    runtime->reply_kind = JOYBUS_REPLY_NONE;
+    runtime->service_state = JOYBUS_PORT_LISTENING;
+}
+
+static void service_joybus_tx_completion(
+    joybus_port_runtime_t *runtime
+) {
+    if (runtime->service_state != JOYBUS_PORT_SENDING) {
+        return;
+    }
+
+    if (pio_interrupt_get(runtime->tx_pio, runtime->tx_sm)) {
+        finish_joybus_reply(runtime, true);
+        return;
+    }
+
+    if (time_reached(runtime->tx_deadline)) {
+        finish_joybus_reply(runtime, false);
+        return;
+    }
+}
+
+static void start_joybus_reply(
+    joybus_port_runtime_t *runtime,
+    uint bit_count,
+    uint32_t reply_word,
+    joybus_reply_kind_t reply_kind
+) {
+    pio_sm_set_enabled(runtime->rx_pio, runtime->rx_sm, false);
+    pio_sm_clear_fifos(runtime->rx_pio, runtime->rx_sm);
+    pio_interrupt_clear(runtime->tx_pio, runtime->tx_sm);
+
+    uint32_t count_word = (uint32_t)(bit_count - 1u) << 27;
+    pio_sm_put_blocking(runtime->tx_pio, runtime->tx_sm, count_word);
+    pio_sm_put_blocking(runtime->tx_pio, runtime->tx_sm, reply_word);
+
+    runtime->reply_kind = reply_kind;
+    runtime->tx_deadline = make_timeout_time_us(500);
+    runtime->service_state = JOYBUS_PORT_SENDING;
 }
 
 static void service_joybus_port(uint port_index) {
-    const joybus_port_runtime_t *runtime =
+    joybus_port_runtime_t *runtime =
         &joybus_runtime[port_index];
 
-    while (!pio_sm_is_rx_fifo_empty(runtime->rx_pio, runtime->rx_sm)) {
-        uint32_t raw = pio_sm_get(runtime->rx_pio, runtime->rx_sm);
-        uint8_t cmd = (uint8_t)(raw & 0xFFu);
-        jb_cmd_total++;
+    service_joybus_tx_completion(runtime);
 
-        if (cmd == 0x00u || cmd == 0xFFu) {
-            if (cmd == 0x00u) {
-                jb_cmd_00++;
-            } else {
-                jb_cmd_ff++;
-            }
-
-            uint32_t meta = shared_state[port_index].meta_word;
-            bool connected = ((meta >> 24) & 1u) != 0u;
-
-            if (!connected) {
-                jb_disconnected++;
-                continue;
-            }
-
-            bool sent = send_joybus_reply(
-                runtime->tx_pio,
-                runtime->tx_sm,
-                runtime->rx_pio,
-                runtime->rx_sm,
-                runtime->rx_offset,
-                &runtime->rx_config,
-                24u,
-                build_identity_reply_word(meta)
-            );
-
-            if (sent) {
-                jb_reply_identity++;
-            } else {
-                jb_tx_timeout++;
-            }
-            continue;
-        }
-
-        if (cmd == 0x01u) {
-            jb_cmd_01++;
-
-            uint32_t meta = shared_state[port_index].meta_word;
-            bool connected = ((meta >> 24) & 1u) != 0u;
-
-            if (!connected) {
-                jb_disconnected++;
-                continue;
-            }
-
-            uint32_t poll_word = shared_state[port_index].poll_word;
-            bool sent = send_joybus_reply(
-                runtime->tx_pio,
-                runtime->tx_sm,
-                runtime->rx_pio,
-                runtime->rx_sm,
-                runtime->rx_offset,
-                &runtime->rx_config,
-                32u,
-                poll_word
-            );
-
-            if (sent) {
-                jb_reply_poll++;
-            } else {
-                jb_tx_timeout++;
-            }
-            continue;
-        }
-
-        jb_unsupported++;
+    if (runtime->service_state != JOYBUS_PORT_LISTENING) {
+        return;
     }
+
+    if (pio_sm_is_rx_fifo_empty(runtime->rx_pio, runtime->rx_sm)) {
+        return;
+    }
+
+    uint32_t raw = pio_sm_get(runtime->rx_pio, runtime->rx_sm);
+    uint8_t cmd = (uint8_t)(raw & 0xFFu);
+    jb_cmd_total++;
+
+    if (cmd == 0x00u || cmd == 0xFFu) {
+        if (cmd == 0x00u) {
+            jb_cmd_00++;
+        } else {
+            jb_cmd_ff++;
+        }
+
+        uint32_t meta = shared_state[port_index].meta_word;
+        bool connected = ((meta >> 24) & 1u) != 0u;
+
+        if (!connected) {
+            jb_disconnected++;
+            return;
+        }
+
+        start_joybus_reply(
+            runtime,
+            24u,
+            build_identity_reply_word(meta),
+            JOYBUS_REPLY_IDENTITY
+        );
+        return;
+    }
+
+    if (cmd == 0x01u) {
+        jb_cmd_01++;
+
+        uint32_t meta = shared_state[port_index].meta_word;
+        bool connected = ((meta >> 24) & 1u) != 0u;
+
+        if (!connected) {
+            jb_disconnected++;
+            return;
+        }
+
+        uint32_t poll_word = shared_state[port_index].poll_word;
+
+        start_joybus_reply(
+            runtime,
+            32u,
+            poll_word,
+            JOYBUS_REPLY_POLL
+        );
+        return;
+    }
+
+    jb_unsupported++;
 }
 
 static void core1_joybus_service(void) {
@@ -1031,6 +1057,9 @@ int main(void) {
         joybus_runtime[port_index].rx_sm = binding->rx_sm;
         joybus_runtime[port_index].rx_offset = rx_offset;
         joybus_runtime[port_index].rx_config = rx_config;
+        joybus_runtime[port_index].service_state = JOYBUS_PORT_LISTENING;
+        joybus_runtime[port_index].reply_kind = JOYBUS_REPLY_NONE;
+        joybus_runtime[port_index].tx_deadline = get_absolute_time();
     }
 
     configure_bus_priority();

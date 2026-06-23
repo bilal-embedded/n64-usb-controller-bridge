@@ -231,9 +231,9 @@ class Results:
             return 1
         print(f"RESULT: PASS (all {self.checks} checks)")
         print("\nReminder: this proves independent routing + stability under")
-        print("simultaneous load. It does NOT prove concurrent-TX or real-N64")
-        print("timing. The blocking Core 1 loop serializes TX, and the fake")
-        print("console's 500 us timeout cannot see real concurrency delay.")
+        print("simultaneous load. It does NOT prove real-N64 timing")
+        print("or guarantee that TX transactions overlapped during this run.")
+        print("The fake console's 500 us timeout cannot see real-console timing limits.")
         return 0
 
 
