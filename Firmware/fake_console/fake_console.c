@@ -32,7 +32,7 @@
 
 #define FIRST_IDENTIFY_DELAY_US 500000u
 #define IDENTIFY_RETRY_US       500000u
-#define REPLY_TIMEOUT_US           500u
+#define REPLY_TIMEOUT_US            220u
 #define POLL_PERIOD_US           16667u
 #define MAX_MISSED_POLLS             3u
 

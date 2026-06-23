@@ -233,7 +233,8 @@ class Results:
         print("\nReminder: this proves independent routing + stability under")
         print("simultaneous load. It does NOT prove real-N64 timing")
         print("or guarantee that TX transactions overlapped during this run.")
-        print("The fake console's 500 us timeout cannot see real-console timing limits.")
+        print("The fake-console full-reply timeout is stricter than before, but")
+        print("this still does not directly measure the real ~62.5 us reply-start deadline.")
         return 0
 
 
