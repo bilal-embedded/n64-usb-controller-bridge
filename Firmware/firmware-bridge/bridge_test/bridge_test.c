@@ -35,6 +35,7 @@
 #include "hardware/structs/bus_ctrl.h"
 
 #include "joybus_cmd_rx.pio.h"
+#include "joybus_cmd_rx_stream.pio.h"
 #include "joybus_reply_console.pio.h"
 
 #define PORT1_DATA_PIN 15u
@@ -1140,6 +1141,7 @@ static void service_joybus_port(uint port_index) {
 
         if (!connected) {
             jb_disconnected++;
+            rearm_rx_sm(runtime->rx_pio, runtime->rx_sm, runtime->rx_offset);
             return;
         }
 
@@ -1160,6 +1162,7 @@ static void service_joybus_port(uint port_index) {
 
         if (!connected) {
             jb_disconnected++;
+            rearm_rx_sm(runtime->rx_pio, runtime->rx_sm, runtime->rx_offset);
             return;
         }
 
@@ -1178,6 +1181,7 @@ static void service_joybus_port(uint port_index) {
     }
 
     jb_unsupported++;
+    rearm_rx_sm(runtime->rx_pio, runtime->rx_sm, runtime->rx_offset);
 }
 
 static void core1_joybus_service(void) {
@@ -1236,7 +1240,7 @@ static void init_joybus_port(
     pio_sm_set_enabled(binding->tx_pio, binding->tx_sm, true);
 
     pio_sm_config rx_config =
-        joybus_cmd_rx_program_get_default_config(rx_offset);
+        joybus_cmd_rx_stream_program_get_default_config(rx_offset);
 
     sm_config_set_in_pins(&rx_config, data_pin);
     sm_config_set_in_shift(&rx_config, false, false, 32);
@@ -1291,11 +1295,11 @@ int main(void) {
     uint tx_offset_pio0 =
         pio_add_program(pio0, &joybus_reply_console_program);
     uint rx_offset_pio0 =
-        pio_add_program(pio0, &joybus_cmd_rx_program);
+        pio_add_program(pio0, &joybus_cmd_rx_stream_program);
     uint tx_offset_pio1 =
         pio_add_program(pio1, &joybus_reply_console_program);
     uint rx_offset_pio1 =
-        pio_add_program(pio1, &joybus_cmd_rx_program);
+        pio_add_program(pio1, &joybus_cmd_rx_stream_program);
 
     for (uint port_index = 0; port_index < IMPLEMENTED_PORT_COUNT; port_index++) {
         const joybus_port_binding_t *binding =
