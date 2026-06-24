@@ -1,4 +1,4 @@
-// bridge_test.c - RC1 single-port client-test firmware.
+// bridge_test.c - RC2 four-port client-test firmware.
 //
 // Proven Joybus timing architecture is intentionally retained:
 //   - PIO0 SM0: controller-side reply transmitter
@@ -6,7 +6,7 @@
 //   - Core 1: dedicated bare-poll Joybus service
 //   - Core 0: bidirectional binary USB protocol and shared-state updates
 //
-// RC1 additions:
+// Current bridge protocol additions:
 //   - HELLO / HELLO_RESP
 //   - HEARTBEAT / HEARTBEAT_RESP
 //   - ERROR responses for valid but unsupported/invalid requests
@@ -42,7 +42,6 @@
 #define PORT3_DATA_PIN 13u
 #define PORT4_DATA_PIN 12u
 
-#define DATA_PIN PORT1_DATA_PIN
 
 typedef struct {
     PIO tx_pio;
@@ -69,7 +68,6 @@ typedef struct {
     PIO rx_pio;
     uint rx_sm;
     uint rx_offset;
-    pio_sm_config rx_config;
     joybus_port_service_state_t service_state;
     joybus_reply_kind_t reply_kind;
     absolute_time_t tx_deadline;
@@ -94,15 +92,10 @@ static const joybus_port_binding_t JOYBUS_PORT_BINDINGS[4] = {
 //
 // IMPORTANT: IMPLEMENTED_PORT_COUNT must match the initialized physical
 // Joybus RX/TX SM and GPIO port-index bindings.
-#define RC1_JOYBUS_PORT_INDEX 0u
 
 _Static_assert(
     IMPLEMENTED_PORT_COUNT == 4u,
     "RC2 expects all four Joybus ports to be implemented"
-);
-_Static_assert(
-    RC1_JOYBUS_PORT_INDEX < IMPLEMENTED_PORT_COUNT,
-    "RC1 Joybus port index is outside the implemented port range"
 );
 _Static_assert(
     sizeof(JOYBUS_PORT_BINDINGS) / sizeof(JOYBUS_PORT_BINDINGS[0]) == 4u,
@@ -122,11 +115,11 @@ _Static_assert(
 #define MSG_INPUT_STATE    0x10u
 #define MSG_ERROR          0x7Fu
 
-// RC1 capability bits. These are firmware-defined until a future spec revision
+// Current firmware capability bits. These are firmware-defined until a future spec revision
 // assigns a formal capability-bit table.
 #define CAP_BASIC_CONTROLLER (1u << 0)
 #define CAP_HOST_WATCHDOG    (1u << 1)
-#define RC1_CAPABILITIES (CAP_BASIC_CONTROLLER | CAP_HOST_WATCHDOG)
+#define CURRENT_CAPABILITIES (CAP_BASIC_CONTROLLER | CAP_HOST_WATCHDOG)
 
 #define ACC_NONE 0u
 #define HOST_STATE_TIMEOUT_US 500000u
@@ -157,7 +150,7 @@ typedef enum {
     ERR_INVALID_HEADER = 9,
 } protocol_error_code_t;
 
-// ERROR payload is an RC1 extension because the supplied spec names ERROR but
+// ERROR payload is a firmware extension because the supplied spec names ERROR but
 // does not define its payload:
 //   byte 0 = protocol_error_code_t
 //   byte 1 = offending msg_type
@@ -227,10 +220,9 @@ static int cobs_decode(
         if (input_index + copy_count > input_len) {
             return -1;
         }
-        if (output_index + copy_count + 1u > output_capacity + 1u) {
+        if (output_index + copy_count > output_capacity) {
             return -1;
         }
-
         for (uint i = 0; i < copy_count; i++) {
             if (output_index >= output_capacity) {
                 return -1;
@@ -382,7 +374,7 @@ static void send_error(
 }
 
 static void send_hello_response(uint16_t seq) {
-    uint32_t capabilities = RC1_CAPABILITIES;
+    uint32_t capabilities = CURRENT_CAPABILITIES;
     uint8_t payload[8] = {
         FW_VERSION_MAJOR,
         FW_VERSION_MINOR,
@@ -419,7 +411,7 @@ static uint8_t build_port_status(uint port) {
     // TODO(Pak/Rumble): OR PORT_STATUS_PAK_MOUNTED,
     // PORT_STATUS_PAK_DIRTY, and PORT_STATUS_RUMBLE_ACTIVE from the
     // future Pak/Rumble shared state once those subsystems are implemented.
-    // RC1 intentionally reports those bits as zero.
+    // RC2 intentionally reports those bits as zero until Pak/Rumble support is implemented.
     return status;
 }
 
@@ -942,8 +934,7 @@ static void core1_joybus_service(void) {
 static void init_joybus_port(
     const joybus_port_binding_t *binding,
     uint tx_offset,
-    uint rx_offset,
-    pio_sm_config *rx_config_out
+    uint rx_offset
 ) {
     uint data_pin = binding->data_pin;
 
@@ -1009,7 +1000,6 @@ static void init_joybus_port(
     pio_sm_clear_fifos(binding->rx_pio, binding->rx_sm);
     pio_sm_set_enabled(binding->rx_pio, binding->rx_sm, true);
 
-    *rx_config_out = rx_config;
 }
 
 static void configure_bus_priority(void) {
@@ -1052,12 +1042,10 @@ int main(void) {
         uint rx_offset =
             binding->rx_pio == pio0 ? rx_offset_pio0 : rx_offset_pio1;
 
-        pio_sm_config rx_config;
         init_joybus_port(
             binding,
             tx_offset,
-            rx_offset,
-            &rx_config
+            rx_offset
         );
 
         joybus_runtime[port_index].tx_pio = binding->tx_pio;
@@ -1065,7 +1053,6 @@ int main(void) {
         joybus_runtime[port_index].rx_pio = binding->rx_pio;
         joybus_runtime[port_index].rx_sm = binding->rx_sm;
         joybus_runtime[port_index].rx_offset = rx_offset;
-        joybus_runtime[port_index].rx_config = rx_config;
         joybus_runtime[port_index].service_state = JOYBUS_PORT_LISTENING;
         joybus_runtime[port_index].reply_kind = JOYBUS_REPLY_NONE;
         joybus_runtime[port_index].tx_deadline = get_absolute_time();
