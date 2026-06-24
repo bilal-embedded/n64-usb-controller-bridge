@@ -190,6 +190,11 @@ typedef struct {
 
 _Static_assert(sizeof(shared_port_state_t) == 8, "shared state must be two words");
 _Static_assert(_Alignof(shared_port_state_t) >= 4, "shared state must be aligned");
+_Static_assert(MEMPAK_SIZE_BYTES == 32768u, "Controller Pak image must be 32 KB");
+_Static_assert(MEMPAK_BLOCK_SIZE == 32u, "Controller Pak block size must be 32 bytes");
+_Static_assert(MEMPAK_BLOCK_COUNT == 1024u, "Controller Pak must have 1024 blocks");
+_Static_assert(MEMPAK_DIRTY_MAP_BYTES == 128u, "Controller Pak dirty map must be 128 bytes");
+_Static_assert(PAK_READ_REPLY_BYTES == 33u, "Controller Pak read reply must be 33 bytes");
 
 static shared_port_state_t shared_state[4] __attribute__((aligned(4)));
 
@@ -197,6 +202,21 @@ static uint32_t host_last_update_us[4];
 static uint32_t host_watchdog_disconnects[4];
 
 static joybus_port_runtime_t joybus_runtime[4];
+
+// Controller Pak live RAM state.
+// The desktop owns persistent .mpk files. The Pico owns the live SRAM copy
+// used by real-time Joybus Pak read/write commands.
+static uint8_t mempak[IMPLEMENTED_PORT_COUNT][MEMPAK_SIZE_BYTES]
+    __attribute__((aligned(4)));
+static uint8_t pak_dirty_map[IMPLEMENTED_PORT_COUNT][MEMPAK_DIRTY_MAP_BYTES]
+    __attribute__((aligned(4)));
+static uint8_t pak_response_buffer[IMPLEMENTED_PORT_COUNT][PAK_READ_REPLY_BYTES]
+    __attribute__((aligned(4)));
+
+// Word-sized state is used so Core 0/Core 1 can later exchange Pak status
+// using aligned 32-bit reads/writes.
+static volatile uint32_t pak_mounted_word[IMPLEMENTED_PORT_COUNT];
+static volatile uint32_t pak_dirty_count[IMPLEMENTED_PORT_COUNT];
 
 static uint8_t rx_stream[RX_STREAM_CAPACITY];
 static uint rx_stream_len = 0;
@@ -213,6 +233,17 @@ static volatile uint32_t jb_reply_poll = 0;
 static volatile uint32_t jb_tx_timeout = 0;
 static volatile uint32_t jb_unsupported = 0;
 static volatile uint32_t jb_disconnected = 0;
+
+static void init_pak_state(void) {
+    memset(mempak, 0, sizeof(mempak));
+    memset(pak_dirty_map, 0, sizeof(pak_dirty_map));
+    memset(pak_response_buffer, 0, sizeof(pak_response_buffer));
+
+    for (uint port = 0; port < IMPLEMENTED_PORT_COUNT; port++) {
+        pak_mounted_word[port] = 0u;
+        pak_dirty_count[port] = 0u;
+    }
+}
 
 static uint16_t crc16_ccitt(const uint8_t *data, uint len) {
     uint16_t crc = 0xFFFFu;
@@ -1107,6 +1138,8 @@ int main(void) {
         host_last_update_us[i] = 0u;
         host_watchdog_disconnects[i] = 0u;
     }
+
+    init_pak_state();
 
     uint tx_offset_pio0 =
         pio_add_program(pio0, &joybus_reply_console_program);
