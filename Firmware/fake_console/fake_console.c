@@ -22,13 +22,16 @@
 #include "hardware/clocks.h"
 
 #include "joybus_cmd_tx.pio.h"
+#include "joybus_cmd_tx_stream.pio.h"
 #include "joybus_controller_reply.pio.h"
 
 #define DATA_PIN 15
 
-#define CMD_IDENTIFY 0x00
-#define CMD_RESET    0xFF
-#define CMD_POLL     0x01
+#define CMD_IDENTIFY  0x00
+#define CMD_RESET     0xFF
+#define CMD_POLL      0x01
+#define CMD_PAK_READ  0x02
+#define CMD_PAK_WRITE 0x03
 
 #define FIRST_IDENTIFY_DELAY_US 500000u
 #define IDENTIFY_RETRY_US       500000u
@@ -86,6 +89,8 @@ static void print_help(void) {
     printf("  i  send one identify/status command (0x00)\n");
     printf("  x  send one reset command (0xFF)\n");
     printf("  p  send one poll command (0x01)\n");
+    printf("  r  send one Pak read command: 0x02 + address\n");
+    printf("  w  send one Pak write command: 0x03 + address + 32 bytes\n");
     printf("  s  print status\n");
     printf("  h  print help\n\n");
 }
@@ -130,15 +135,74 @@ static void reset_reply_capture(void) {
     pio_interrupt_clear(pio, 0);
 }
 
-static bool joybus_transaction(uint8_t command, uint expected_bits, uint32_t *reply_word) {
-    if (expected_bits == 0u || expected_bits > 32u || reply_word == NULL) {
+static void pack_command_words(
+    const uint8_t *bytes,
+    uint byte_count,
+    uint32_t *words,
+    uint *word_count
+) {
+    uint out_words = 0u;
+    uint bit_pos = 31u;
+    uint32_t word = 0u;
+
+    for (uint i = 0; i < byte_count; i++) {
+        for (int bit = 7; bit >= 0; bit--) {
+            if ((bytes[i] & (1u << bit)) != 0u) {
+                word |= (1u << bit_pos);
+            }
+
+            if (bit_pos == 0u) {
+                words[out_words++] = word;
+                word = 0u;
+                bit_pos = 31u;
+            } else {
+                bit_pos--;
+            }
+        }
+    }
+
+    if (bit_pos != 31u) {
+        words[out_words++] = word;
+    }
+
+    *word_count = out_words;
+}
+
+static bool joybus_transaction_bytes(
+    const uint8_t *command_bytes,
+    uint command_len,
+    uint expected_bits,
+    uint32_t *reply_word
+) {
+    if (command_bytes == NULL || command_len == 0u || command_len > 35u) {
+        return false;
+    }
+
+    if (expected_bits == 0u) {
+        reply_word = NULL;
+    } else if (expected_bits > 32u || reply_word == NULL) {
         return false;
     }
 
     reset_reply_capture();
 
-    pio_sm_put_blocking(pio, reply_sm, expected_bits - 1u);
-    pio_sm_put_blocking(pio, command_sm, ((uint32_t)command) << 24);
+    if (expected_bits > 0u) {
+        pio_sm_put_blocking(pio, reply_sm, expected_bits - 1u);
+    }
+
+    uint32_t words[9];
+    uint word_count = 0u;
+    pack_command_words(command_bytes, command_len, words, &word_count);
+
+    pio_sm_put_blocking(pio, command_sm, (command_len * 8u) - 1u);
+    for (uint i = 0; i < word_count; i++) {
+        pio_sm_put_blocking(pio, command_sm, words[i]);
+    }
+
+    if (expected_bits == 0u) {
+        last_transaction_had_reply = false;
+        return true;
+    }
 
     absolute_time_t deadline = make_timeout_time_us(REPLY_TIMEOUT_US);
 
@@ -155,6 +219,16 @@ static bool joybus_transaction(uint8_t command, uint expected_bits, uint32_t *re
     *reply_word = pio_sm_get(pio, reply_sm);
     last_transaction_had_reply = true;
     return true;
+}
+
+static bool joybus_transaction(uint8_t command, uint expected_bits, uint32_t *reply_word) {
+    uint8_t command_bytes[1] = { command };
+    return joybus_transaction_bytes(
+        command_bytes,
+        1u,
+        expected_bits,
+        reply_word
+    );
 }
 
 static bool identify_once(uint8_t command, bool print_result) {
@@ -217,6 +291,39 @@ static bool poll_once(bool print_result) {
     }
 
     return true;
+}
+
+static void pak_read_test_once(void) {
+    // Address 0x0000 with checksum bits already zero is valid for first spike.
+    // This command is: 0x02 + addr_hi + addr_lo.
+    uint8_t cmd[3] = {
+        CMD_PAK_READ,
+        0x00u,
+        0x00u,
+    };
+
+    printf("PAK READ TX: 02 00 00\n");
+
+    // Bridge does not implement real Pak reply yet, so expect no reply for now.
+    (void)joybus_transaction_bytes(cmd, sizeof(cmd), 0u, NULL);
+    printf("PAK READ command sent\n");
+}
+
+static void pak_write_test_once(void) {
+    uint8_t cmd[35];
+    cmd[0] = CMD_PAK_WRITE;
+    cmd[1] = 0x00u;
+    cmd[2] = 0x00u;
+
+    for (uint i = 0; i < 32u; i++) {
+        cmd[3u + i] = (uint8_t)i;
+    }
+
+    printf("PAK WRITE TX: 03 00 00 + 32 data bytes\n");
+
+    // Bridge does not implement real Pak write reply yet, so expect no reply for now.
+    (void)joybus_transaction_bytes(cmd, sizeof(cmd), 0u, NULL);
+    printf("PAK WRITE command sent\n");
 }
 
 static void enter_searching(uint64_t now, const char *reason, bool count_disconnect) {
@@ -330,6 +437,16 @@ static void service_terminal(void) {
                 (void)poll_once(true);
                 break;
 
+            case 'r':
+            case 'R':
+                pak_read_test_once();
+                break;
+
+            case 'w':
+            case 'W':
+                pak_write_test_once();
+                break;
+
             case 's':
             case 'S':
                 print_status();
@@ -363,7 +480,7 @@ int main(void) {
     stdio_init_all();
     stdio_set_translate_crlf(&stdio_usb, false);
 
-    command_offset = pio_add_program(pio, &joybus_cmd_tx_program);
+    command_offset = pio_add_program(pio, &joybus_cmd_tx_stream_program);
     reply_offset = pio_add_program(pio, &joybus_controller_reply_program);
 
     pio_gpio_init(pio, DATA_PIN);
@@ -372,9 +489,9 @@ int main(void) {
     pio_sm_set_pindirs_with_mask(pio, command_sm, 0, 1u << DATA_PIN);
 
     pio_sm_config command_config =
-        joybus_cmd_tx_program_get_default_config(command_offset);
+        joybus_cmd_tx_stream_program_get_default_config(command_offset);
     sm_config_set_set_pins(&command_config, DATA_PIN, 1);
-    sm_config_set_out_shift(&command_config, false, false, 32);
+    sm_config_set_out_shift(&command_config, false, true, 32);
     sm_config_set_clkdiv(
         &command_config,
         (float)clock_get_hz(clk_sys) / 8000000.0f

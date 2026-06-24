@@ -35,6 +35,7 @@ add_executable(fake_console
 )
 
 pico_generate_pio_header(fake_console ${CMAKE_CURRENT_LIST_DIR}/joybus_cmd_tx.pio)
+pico_generate_pio_header(fake_console ${CMAKE_CURRENT_LIST_DIR}/joybus_cmd_tx_stream.pio)
 pico_generate_pio_header(fake_console ${CMAKE_CURRENT_LIST_DIR}/joybus_controller_reply.pio)
 
 pico_set_program_name(fake_console "fake_console")
