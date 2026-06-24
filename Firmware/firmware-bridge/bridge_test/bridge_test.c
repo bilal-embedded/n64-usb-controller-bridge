@@ -266,6 +266,52 @@ static void init_pak_state(void) {
     }
 }
 
+static void mount_controller_pak(uint port) {
+    if (!pak_port_valid(port)) {
+        return;
+    }
+
+    // A new mount starts from a clean RAM image. The desktop must upload
+    // the full 32 KB .mpk image using PAK_UPLOAD_CHUNK messages.
+    clear_pak_port_state(port);
+
+    __dmb();
+    pak_mounted_word[port] = 1u;
+}
+
+static bool pak_upload_chunk(
+    uint port,
+    uint16_t offset,
+    const uint8_t *data,
+    uint8_t length
+) {
+    if (!pak_port_valid(port) || data == NULL) {
+        return false;
+    }
+
+    if (!pak_is_mounted(port)) {
+        return false;
+    }
+
+    if (length != MEMPAK_BLOCK_SIZE) {
+        return false;
+    }
+
+    if ((offset & (MEMPAK_BLOCK_SIZE - 1u)) != 0u) {
+        return false;
+    }
+
+    if ((uint32_t)offset + length > MEMPAK_SIZE_BYTES) {
+        return false;
+    }
+
+    memcpy(&mempak[port][offset], data, length);
+
+    // Uploading from desktop defines the clean baseline. Dirty bits are only
+    // for later N64-side writes, not for initial desktop uploads.
+    return true;
+}
+
 static uint16_t crc16_ccitt(const uint8_t *data, uint len) {
     uint16_t crc = 0xFFFFu;
     for (uint i = 0; i < len; i++) {
@@ -781,6 +827,80 @@ static void handle_valid_frame(const uint8_t *frame, uint len) {
             );
 
             host_last_update_us[port] = time_us_32();
+            pkt_ok++;
+            return;
+        }
+
+        case MSG_PAK_MOUNT:
+            if (port >= IMPLEMENTED_PORT_COUNT) {
+                pkt_bad++;
+                send_error(seq, port, msg_type, ERR_INVALID_PORT, port);
+                return;
+            }
+
+            if (payload_len != 0u) {
+                pkt_bad++;
+                send_error(
+                    seq,
+                    port,
+                    msg_type,
+                    ERR_INVALID_PAYLOAD_LENGTH,
+                    (uint8_t)payload_len
+                );
+                return;
+            }
+
+            mount_controller_pak(port);
+            pkt_ok++;
+            return;
+
+        case MSG_PAK_UPLOAD_CHUNK: {
+            if (port >= IMPLEMENTED_PORT_COUNT) {
+                pkt_bad++;
+                send_error(seq, port, msg_type, ERR_INVALID_PORT, port);
+                return;
+            }
+
+            if (payload_len < 3u) {
+                pkt_bad++;
+                send_error(
+                    seq,
+                    port,
+                    msg_type,
+                    ERR_INVALID_PAYLOAD_LENGTH,
+                    (uint8_t)payload_len
+                );
+                return;
+            }
+
+            uint16_t pak_offset =
+                (uint16_t)payload[0] |
+                ((uint16_t)payload[1] << 8);
+            uint8_t chunk_len = payload[2];
+
+            if (payload_len != (uint16_t)(3u + chunk_len)) {
+                pkt_bad++;
+                send_error(
+                    seq,
+                    port,
+                    msg_type,
+                    ERR_INVALID_PAYLOAD_LENGTH,
+                    (uint8_t)payload_len
+                );
+                return;
+            }
+
+            if (!pak_upload_chunk(
+                    port,
+                    pak_offset,
+                    payload + 3u,
+                    chunk_len
+                )) {
+                pkt_bad++;
+                send_error(seq, port, msg_type, ERR_INVALID_PAYLOAD, 0u);
+                return;
+            }
+
             pkt_ok++;
             return;
         }
