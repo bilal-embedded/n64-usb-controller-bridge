@@ -588,7 +588,7 @@ static uint8_t build_port_status(uint port) {
     uint8_t status = 0u;
 
     if (connected) {
-    status |= PORT_STATUS_CONNECTED;
+        status |= PORT_STATUS_CONNECTED;
     }
 
     if (pak_is_mounted(port)) {
@@ -1055,6 +1055,19 @@ static void pause_rx_sm(
     pio_sm_clear_fifos(rx_pio, rx_sm);
 }
 
+static void wait_one_byte_command_stop_guard(void) {
+    // The streaming RX PIO pushes the command byte immediately after the
+    // 8 command bits. For one-byte Joybus commands, the console still has
+    // a final stop pulse after the command byte.
+    //
+    // Wait briefly before replying so the first controller reply bit is not
+    // sampled as idle-high by the fake console / N64.
+    //
+    // Future Pak 0x02/0x03 support must drain the remaining command bytes
+    // first, then apply the appropriate final stop/reply timing.
+    busy_wait_us(4);
+}
+
 static void finish_joybus_reply(
     joybus_port_runtime_t *runtime,
     bool success
@@ -1143,6 +1156,10 @@ static void service_joybus_port(uint port_index) {
     pause_rx_sm(runtime->rx_pio, runtime->rx_sm);
 
     jb_cmd_total++;
+
+    if (cmd == 0x00u || cmd == 0xFFu || cmd == 0x01u) {
+        wait_one_byte_command_stop_guard();
+    }
 
     if (cmd == 0x00u || cmd == 0xFFu) {
         if (cmd == 0x00u) {
