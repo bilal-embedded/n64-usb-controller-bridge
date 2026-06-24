@@ -1,0 +1,25 @@
+.program joybus_cmd_rx_stream
+
+; Streaming Joybus console receiver.
+; Receives continuous console bits and pushes one byte every 8 bits.
+; Core 1 decides how many bytes to drain for each command.
+;
+; SM clock = 8 MHz, so 1 cycle = 0.125 us.
+; Sampling point is approximately 2 us after falling edge.
+
+.wrap_target
+    wait 1 pin 0
+
+byte_loop:
+    set x, 7
+
+bitloop:
+    wait 0 pin 0
+    nop [14]
+    in pins, 1
+    wait 1 pin 0
+    jmp x-- bitloop
+
+    push block
+    jmp byte_loop
+.wrap
