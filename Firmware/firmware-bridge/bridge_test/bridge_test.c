@@ -219,6 +219,23 @@ static uint8_t pak_response_buffer[IMPLEMENTED_PORT_COUNT][PAK_READ_REPLY_BYTES]
 static volatile uint32_t pak_mounted_word[IMPLEMENTED_PORT_COUNT];
 static volatile uint32_t pak_dirty_count[IMPLEMENTED_PORT_COUNT];
 
+typedef struct {
+    volatile uint32_t valid;
+    uint16_t address;
+    uint8_t data[MEMPAK_BLOCK_SIZE];
+} pending_pak_write_t;
+
+static pending_pak_write_t pending_pak_write[IMPLEMENTED_PORT_COUNT]
+    __attribute__((aligned(4)));
+
+static volatile uint32_t jb_pak_read_rx = 0;
+static volatile uint32_t jb_pak_write_rx = 0;
+static volatile uint32_t jb_pak_write_queue = 0;
+static volatile uint32_t jb_pak_write_drop = 0;
+static volatile uint32_t jb_pak_write_commit = 0;
+static volatile uint32_t jb_pak_rx_timeout = 0;
+static volatile uint32_t jb_pak_addr_crc_bad = 0;
+
 static uint8_t rx_stream[RX_STREAM_CAPACITY];
 static uint rx_stream_len = 0;
 
@@ -234,12 +251,30 @@ static volatile uint32_t jb_reply_poll = 0;
 static volatile uint32_t jb_tx_timeout = 0;
 static volatile uint32_t jb_unsupported = 0;
 static volatile uint32_t jb_disconnected = 0;
-static volatile uint32_t jb_pak_read_rx = 0;
-static volatile uint32_t jb_pak_write_rx = 0;
-static volatile uint32_t jb_pak_rx_timeout = 0;
 
 static bool pak_port_valid(uint port) {
     return port < IMPLEMENTED_PORT_COUNT;
+}
+
+
+static void mark_pak_dirty_chunk(uint port, uint16_t offset) {
+    if (!pak_port_valid(port)) {
+        return;
+    }
+
+    uint block = offset / MEMPAK_BLOCK_SIZE;
+    if (block >= MEMPAK_BLOCK_COUNT) {
+        return;
+    }
+
+    uint byte_index = block / 8u;
+    uint bit_index = block % 8u;
+    uint8_t mask = (uint8_t)(1u << bit_index);
+
+    if ((pak_dirty_map[port][byte_index] & mask) == 0u) {
+        pak_dirty_map[port][byte_index] |= mask;
+        pak_dirty_count[port]++;
+    }
 }
 
 static bool pak_is_mounted(uint port) {
@@ -384,6 +419,43 @@ static bool mempak_address_crc_valid(uint16_t address) {
 
 static uint16_t mempak_aligned_offset(uint16_t address) {
     return (uint16_t)(address & PAK_ADDRESS_DATA_MASK);
+}
+
+
+
+static void service_pending_pak_writes(void) {
+    for (uint port = 0; port < IMPLEMENTED_PORT_COUNT; port++) {
+        if (pending_pak_write[port].valid == 0u) {
+            continue;
+        }
+
+        __dmb();
+
+        uint16_t pak_address = pending_pak_write[port].address;
+        uint8_t data[MEMPAK_BLOCK_SIZE];
+        memcpy(data, pending_pak_write[port].data, MEMPAK_BLOCK_SIZE);
+
+        if (!mempak_address_crc_valid(pak_address)) {
+            jb_pak_addr_crc_bad++;
+        }
+
+        uint16_t offset = mempak_aligned_offset(pak_address);
+
+        if ((uint32_t)offset + MEMPAK_BLOCK_SIZE <= MEMPAK_SIZE_BYTES) {
+            if (!pak_is_mounted(port)) {
+                // Do not clear the entire Pak image from the Joybus timing path.
+                // Mount here on Core 0 only.
+                pak_mounted_word[port] = 1u;
+            }
+
+            memcpy(&mempak[port][offset], data, MEMPAK_BLOCK_SIZE);
+            mark_pak_dirty_chunk(port, offset);
+            __dmb();
+            jb_pak_write_commit++;
+        }
+
+        pending_pak_write[port].valid = 0u;
+    }
 }
 
 static int cobs_decode(
@@ -1101,6 +1173,30 @@ static bool drain_joybus_extra_bytes(
     return true;
 }
 
+
+static void queue_pak_write_from_joybus(
+    uint port,
+    uint16_t address,
+    const uint8_t *data
+) {
+    if (port >= IMPLEMENTED_PORT_COUNT || data == NULL) {
+        return;
+    }
+
+    if (pending_pak_write[port].valid != 0u) {
+        jb_pak_write_drop++;
+        return;
+    }
+
+    pending_pak_write[port].address = address;
+    memcpy(pending_pak_write[port].data, data, MEMPAK_BLOCK_SIZE);
+
+    __dmb();
+    pending_pak_write[port].valid = 1u;
+    jb_pak_write_queue++;
+}
+
+
 static void finish_joybus_reply(
     joybus_port_runtime_t *runtime,
     bool success
@@ -1184,22 +1280,42 @@ static void service_joybus_port(uint port_index) {
     jb_cmd_total++;
 
     if (cmd == JOYBUS_CMD_PAK_READ || cmd == JOYBUS_CMD_PAK_WRITE) {
-        // Spike-stage safety behavior:
-        // Do not try to parse the long Pak packet yet.
-        // 0x02 has 2 more bytes. 0x03 has 34 more bytes.
-        // Pause RX while the rest of the packet passes on the wire,
-        // then clear FIFO and rearm cleanly for the next identify/poll.
+        uint8_t extra[34];
+        uint extra_len = cmd == JOYBUS_CMD_PAK_READ ? 2u : 34u;
+
+        bool drained = drain_joybus_extra_bytes(
+            runtime,
+            extra,
+            extra_len,
+            10000u
+        );
+
         pause_rx_sm(runtime->rx_pio, runtime->rx_sm);
 
-        if (cmd == JOYBUS_CMD_PAK_WRITE) {
-            busy_wait_us(4000u);
-        } else {
-            busy_wait_us(600u);
+        if (!drained) {
+            jb_pak_rx_timeout++;
+            rearm_rx_sm(runtime->rx_pio, runtime->rx_sm, runtime->rx_offset);
+            return;
         }
 
-        pio_sm_clear_fifos(runtime->rx_pio, runtime->rx_sm);
-        pio_sm_restart(runtime->rx_pio, runtime->rx_sm);
+        if (cmd == JOYBUS_CMD_PAK_READ) {
+            jb_pak_read_rx++;
+            rearm_rx_sm(runtime->rx_pio, runtime->rx_sm, runtime->rx_offset);
+            return;
+        }
+
+        jb_pak_write_rx++;
+
+        uint16_t pak_address =
+            ((uint16_t)extra[0] << 8) | (uint16_t)extra[1];
+
         rearm_rx_sm(runtime->rx_pio, runtime->rx_sm, runtime->rx_offset);
+
+        queue_pak_write_from_joybus(
+            port_index,
+            pak_address,
+            &extra[2]
+        );
         return;
     }
 
@@ -1415,6 +1531,7 @@ int main(void) {
 
     while (true) {
         service_usb_receive();
+        service_pending_pak_writes();
         service_host_watchdog();
         tight_loop_contents();
     }
