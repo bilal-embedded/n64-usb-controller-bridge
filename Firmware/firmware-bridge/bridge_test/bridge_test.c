@@ -234,6 +234,9 @@ static volatile uint32_t jb_reply_poll = 0;
 static volatile uint32_t jb_tx_timeout = 0;
 static volatile uint32_t jb_unsupported = 0;
 static volatile uint32_t jb_disconnected = 0;
+static volatile uint32_t jb_pak_read_rx = 0;
+static volatile uint32_t jb_pak_write_rx = 0;
+static volatile uint32_t jb_pak_rx_timeout = 0;
 
 static bool pak_port_valid(uint port) {
     return port < IMPLEMENTED_PORT_COUNT;
@@ -1068,6 +1071,36 @@ static void wait_one_byte_command_stop_guard(void) {
     busy_wait_us(4);
 }
 
+static bool drain_joybus_extra_bytes(
+    joybus_port_runtime_t *runtime,
+    uint8_t *out,
+    uint count,
+    uint timeout_us
+) {
+    if (runtime == NULL || out == NULL) {
+        return false;
+    }
+
+    uint received = 0u;
+    absolute_time_t deadline = make_timeout_time_us(timeout_us);
+
+    while (received < count) {
+        if (!pio_sm_is_rx_fifo_empty(runtime->rx_pio, runtime->rx_sm)) {
+            uint32_t raw = pio_sm_get(runtime->rx_pio, runtime->rx_sm);
+            out[received++] = (uint8_t)(raw & 0xFFu);
+            continue;
+        }
+
+        if (time_reached(deadline)) {
+            return false;
+        }
+
+        tight_loop_contents();
+    }
+
+    return true;
+}
+
 static void finish_joybus_reply(
     joybus_port_runtime_t *runtime,
     bool success
@@ -1148,14 +1181,32 @@ static void service_joybus_port(uint port_index) {
     uint32_t raw = pio_sm_get(runtime->rx_pio, runtime->rx_sm);
     uint8_t cmd = (uint8_t)(raw & 0xFFu);
 
-    // For the current spike, supported controller commands are still one-byte
+    jb_cmd_total++;
+
+    if (cmd == JOYBUS_CMD_PAK_READ || cmd == JOYBUS_CMD_PAK_WRITE) {
+        // Spike-stage safety behavior:
+        // Do not try to parse the long Pak packet yet.
+        // 0x02 has 2 more bytes. 0x03 has 34 more bytes.
+        // Pause RX while the rest of the packet passes on the wire,
+        // then clear FIFO and rearm cleanly for the next identify/poll.
+        pause_rx_sm(runtime->rx_pio, runtime->rx_sm);
+
+        if (cmd == JOYBUS_CMD_PAK_WRITE) {
+            busy_wait_us(4000u);
+        } else {
+            busy_wait_us(600u);
+        }
+
+        pio_sm_clear_fifos(runtime->rx_pio, runtime->rx_sm);
+        pio_sm_restart(runtime->rx_pio, runtime->rx_sm);
+        rearm_rx_sm(runtime->rx_pio, runtime->rx_sm, runtime->rx_offset);
+        return;
+    }
+
+    // For the current spike, normal controller commands are still one-byte
     // commands. Pause RX immediately so the streaming RX program does not
     // accidentally sample the console stop bit as the start of another byte.
-    // Future Pak 0x02/0x03 handling will explicitly drain the remaining bytes
-    // before pausing RX.
     pause_rx_sm(runtime->rx_pio, runtime->rx_sm);
-
-    jb_cmd_total++;
 
     if (cmd == 0x00u || cmd == 0xFFu || cmd == 0x01u) {
         wait_one_byte_command_stop_guard();

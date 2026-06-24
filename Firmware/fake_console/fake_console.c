@@ -26,9 +26,11 @@
 
 #define DATA_PIN 15
 
-#define CMD_IDENTIFY 0x00
-#define CMD_RESET    0xFF
-#define CMD_POLL     0x01
+#define CMD_IDENTIFY  0x00
+#define CMD_RESET     0xFF
+#define CMD_POLL      0x01
+#define CMD_PAK_READ  0x02
+#define CMD_PAK_WRITE 0x03
 
 #define FIRST_IDENTIFY_DELAY_US 500000u
 #define IDENTIFY_RETRY_US       500000u
@@ -86,6 +88,8 @@ static void print_help(void) {
     printf("  i  send one identify/status command (0x00)\n");
     printf("  x  send one reset command (0xFF)\n");
     printf("  p  send one poll command (0x01)\n");
+    printf("  r  send one Pak read command: 0x02 + address\n");
+    printf("  w  send one Pak write command: 0x03 + address + 32 bytes\n");
     printf("  s  print status\n");
     printf("  h  print help\n\n");
 }
@@ -219,6 +223,118 @@ static bool poll_once(bool print_result) {
     return true;
 }
 
+
+static void restore_pio_after_cpu_tx(void) {
+    pio_gpio_init(pio, DATA_PIN);
+
+    pio_sm_set_enabled(pio, command_sm, false);
+    pio_sm_clear_fifos(pio, command_sm);
+    pio_sm_restart(pio, command_sm);
+    pio_sm_clkdiv_restart(pio, command_sm);
+    pio_sm_exec(pio, command_sm, pio_encode_jmp(command_offset));
+    pio_sm_set_enabled(pio, command_sm, true);
+
+    reset_reply_capture();
+}
+
+static void cpu_release_line(void) {
+    gpio_set_dir(DATA_PIN, false);
+}
+
+static void cpu_drive_low(void) {
+    gpio_put(DATA_PIN, 0);
+    gpio_set_dir(DATA_PIN, true);
+}
+
+static void cpu_send_joybus_bit(bool bit_is_one) {
+    if (bit_is_one) {
+        cpu_drive_low();
+        busy_wait_us(1);
+        cpu_release_line();
+        busy_wait_us(3);
+    } else {
+        cpu_drive_low();
+        busy_wait_us(3);
+        cpu_release_line();
+        busy_wait_us(1);
+    }
+}
+
+static void cpu_send_joybus_bytes(const uint8_t *bytes, uint byte_count) {
+    if (bytes == NULL || byte_count == 0u) {
+        return;
+    }
+
+    pio_sm_set_enabled(pio, command_sm, false);
+    pio_sm_set_enabled(pio, reply_sm, false);
+    pio_sm_clear_fifos(pio, command_sm);
+    pio_sm_clear_fifos(pio, reply_sm);
+
+    gpio_set_function(DATA_PIN, GPIO_FUNC_SIO);
+    gpio_put(DATA_PIN, 0);
+    cpu_release_line();
+    busy_wait_us(20);
+
+    for (uint i = 0; i < byte_count; i++) {
+        for (int bit = 7; bit >= 0; bit--) {
+            cpu_send_joybus_bit((bytes[i] & (1u << bit)) != 0u);
+        }
+    }
+
+    // Console stop bit.
+    cpu_drive_low();
+    busy_wait_us(1);
+    cpu_release_line();
+    busy_wait_us(100);
+
+    restore_pio_after_cpu_tx();
+}
+
+
+static void delay_auto_after_pak_command(void) {
+    // The fake-console Pak spike currently sends 0x02/0x03 but does not
+    // wait for a real Pak reply yet.
+    //
+    // If automatic polling resumes immediately after the long 35-byte write,
+    // the bridge may still be rearming its streaming RX path and the fake
+    // console can miss 3 polls in a row.
+    //
+    // Give the bridge a clean recovery window before normal 60 Hz polling.
+    uint64_t now = time_us_64();
+    consecutive_poll_misses = 0;
+    next_poll_us = now + 100000u;  // 100 ms guard window
+}
+
+static void pak_read_test_once(void) {
+    uint8_t cmd[3] = {
+        CMD_PAK_READ,
+        0x00u,
+        0x00u,
+    };
+
+    printf("PAK READ CPU TX: 02 00 00\n");
+    cpu_send_joybus_bytes(cmd, sizeof(cmd));
+    delay_auto_after_pak_command();
+    printf("PAK READ command sent; AUTO poll delayed 100 ms\n");
+}
+
+static void pak_write_test_once(void) {
+    uint8_t cmd[35];
+    cmd[0] = CMD_PAK_WRITE;
+    cmd[1] = 0x00u;
+    cmd[2] = 0x00u;
+
+    for (uint i = 0; i < 32u; i++) {
+        cmd[3u + i] = (uint8_t)i;
+    }
+
+    printf("PAK WRITE CPU TX: 03 00 00 + 32 data bytes\n");
+    cpu_send_joybus_bytes(cmd, sizeof(cmd));
+    delay_auto_after_pak_command();
+    printf("PAK WRITE command sent; AUTO poll delayed 100 ms\n");
+}
+
+
 static void enter_searching(uint64_t now, const char *reason, bool count_disconnect) {
     if (count_disconnect && state == STATE_CONNECTED) {
         stats.disconnect_events++;
@@ -328,6 +444,16 @@ static void service_terminal(void) {
             case 'p':
             case 'P':
                 (void)poll_once(true);
+                break;
+
+            case 'r':
+            case 'R':
+                pak_read_test_once();
+                break;
+
+            case 'w':
+            case 'W':
+                pak_write_test_once();
                 break;
 
             case 's':
