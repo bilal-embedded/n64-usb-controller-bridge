@@ -234,14 +234,35 @@ static volatile uint32_t jb_tx_timeout = 0;
 static volatile uint32_t jb_unsupported = 0;
 static volatile uint32_t jb_disconnected = 0;
 
-static void init_pak_state(void) {
-    memset(mempak, 0, sizeof(mempak));
-    memset(pak_dirty_map, 0, sizeof(pak_dirty_map));
-    memset(pak_response_buffer, 0, sizeof(pak_response_buffer));
+static bool pak_port_valid(uint port) {
+    return port < IMPLEMENTED_PORT_COUNT;
+}
 
+static bool pak_is_mounted(uint port) {
+    return pak_port_valid(port) && pak_mounted_word[port] != 0u;
+}
+
+static bool pak_has_dirty_chunks(uint port) {
+    return pak_port_valid(port) && pak_dirty_count[port] != 0u;
+}
+
+static void clear_pak_port_state(uint port) {
+    if (!pak_port_valid(port)) {
+        return;
+    }
+
+    memset(mempak[port], 0, sizeof(mempak[port]));
+    memset(pak_dirty_map[port], 0, sizeof(pak_dirty_map[port]));
+    memset(pak_response_buffer[port], 0, sizeof(pak_response_buffer[port]));
+
+    __dmb();
+    pak_mounted_word[port] = 0u;
+    pak_dirty_count[port] = 0u;
+}
+
+static void init_pak_state(void) {
     for (uint port = 0; port < IMPLEMENTED_PORT_COUNT; port++) {
-        pak_mounted_word[port] = 0u;
-        pak_dirty_count[port] = 0u;
+        clear_pak_port_state(port);
     }
 }
 
@@ -520,13 +541,19 @@ static uint8_t build_port_status(uint port) {
     uint8_t status = 0u;
 
     if (connected) {
-        status |= PORT_STATUS_CONNECTED;
+    status |= PORT_STATUS_CONNECTED;
     }
 
-    // TODO(Pak/Rumble): OR PORT_STATUS_PAK_MOUNTED,
-    // PORT_STATUS_PAK_DIRTY, and PORT_STATUS_RUMBLE_ACTIVE from the
-    // future Pak/Rumble shared state once those subsystems are implemented.
-    // RC2 intentionally reports those bits as zero until Pak/Rumble support is implemented.
+    if (pak_is_mounted(port)) {
+        status |= PORT_STATUS_PAK_MOUNTED;
+    }
+
+    if (pak_has_dirty_chunks(port)) {
+        status |= PORT_STATUS_PAK_DIRTY;
+    }
+
+    // TODO(Rumble): OR PORT_STATUS_RUMBLE_ACTIVE from the future Rumble
+    // shared state once that subsystem is implemented.
     return status;
 }
 
