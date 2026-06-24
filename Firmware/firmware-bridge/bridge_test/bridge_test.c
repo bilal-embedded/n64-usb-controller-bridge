@@ -1309,7 +1309,20 @@ static void service_joybus_port(uint port_index) {
         uint16_t pak_address =
             ((uint16_t)extra[0] << 8) | (uint16_t)extra[1];
 
-        rearm_rx_sm(runtime->rx_pio, runtime->rx_sm, runtime->rx_offset);
+        uint8_t write_crc = mempak_data_crc8(&extra[2]);
+
+        // Real Controller Pak write replies must begin within about 62.5 us
+        // after the console stop bit. Add a short delay so the fake-console
+        // CPU-bitbang path has time to hand the pin back to the PIO reply
+        // receiver, while still staying inside the real accessory reply window.
+        busy_wait_us(35);
+
+        start_joybus_reply(
+            runtime,
+            8u,
+            ((uint32_t)write_crc << 24),
+            JOYBUS_REPLY_NONE
+        );
 
         queue_pak_write_from_joybus(
             port_index,

@@ -20,6 +20,7 @@
 #include "pico/stdio_usb.h"
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
+#include "hardware/sync.h"
 
 #include "joybus_cmd_tx.pio.h"
 #include "joybus_controller_reply.pio.h"
@@ -266,10 +267,11 @@ static void cpu_send_joybus_bytes(const uint8_t *bytes, uint byte_count) {
     }
 
     pio_sm_set_enabled(pio, command_sm, false);
-    pio_sm_set_enabled(pio, reply_sm, false);
     pio_sm_clear_fifos(pio, command_sm);
-    pio_sm_clear_fifos(pio, reply_sm);
 
+    // Do not disable/clear reply_sm here.
+    // For long CPU-bitbang Pak commands, reply_sm is pre-armed before TX
+    // and waits for IRQ0 to begin capturing the controller/accessory reply.
     gpio_set_function(DATA_PIN, GPIO_FUNC_SIO);
     gpio_put(DATA_PIN, 0);
     cpu_release_line();
@@ -281,13 +283,59 @@ static void cpu_send_joybus_bytes(const uint8_t *bytes, uint byte_count) {
         }
     }
 
-    // Console stop bit.
+    // Console stop bit: approx 1 us LOW then release.
     cpu_drive_low();
     busy_wait_us(1);
     cpu_release_line();
-    busy_wait_us(100);
 
-    restore_pio_after_cpu_tx();
+    // Hand pin back to PIO input and emulate the IRQ normally produced by
+    // joybus_cmd_tx.pio at the start of the console stop-bit HIGH interval.
+    // The reply PIO waits for this IRQ before capturing the accessory reply.
+    pio_gpio_init(pio, DATA_PIN);
+    pio->irq_force = 1u << 0;
+}
+
+static bool cpu_read_joybus_reply_byte(uint8_t *reply, uint timeout_us) {
+    if (reply == NULL) {
+        return false;
+    }
+
+    uint8_t value = 0u;
+    absolute_time_t deadline = make_timeout_time_us(timeout_us);
+
+    for (uint bit = 0; bit < 8u; bit++) {
+        // Wait for controller/device to start this reply bit by pulling LOW.
+        while (gpio_get(DATA_PIN) != 0) {
+            if (time_reached(deadline)) {
+                stats.reply_timeouts++;
+                last_transaction_had_reply = false;
+                return false;
+            }
+            tight_loop_contents();
+        }
+
+        // Joybus bit sample point:
+        // 1-bit is LOW ~1 us then HIGH, 0-bit is LOW ~3 us.
+        // Sampling around 2 us after falling edge distinguishes both.
+        busy_wait_us(2);
+
+        bool sampled_high = gpio_get(DATA_PIN) != 0;
+        value = (uint8_t)((value << 1) | (sampled_high ? 1u : 0u));
+
+        // Wait for line to return HIGH before next bit.
+        while (gpio_get(DATA_PIN) == 0) {
+            if (time_reached(deadline)) {
+                stats.reply_timeouts++;
+                last_transaction_had_reply = false;
+                return false;
+            }
+            tight_loop_contents();
+        }
+    }
+
+    *reply = value;
+    last_transaction_had_reply = true;
+    return true;
 }
 
 
@@ -314,6 +362,7 @@ static void pak_read_test_once(void) {
 
     printf("PAK READ CPU TX: 02 00 00\n");
     cpu_send_joybus_bytes(cmd, sizeof(cmd));
+    restore_pio_after_cpu_tx();
     delay_auto_after_pak_command();
     printf("PAK READ command sent; AUTO poll delayed 100 ms\n");
 }
@@ -329,8 +378,50 @@ static void pak_write_test_once(void) {
     }
 
     printf("PAK WRITE CPU TX: 03 00 00 + 32 data bytes\n");
+
+    uint32_t ack_word = 0u;
+    bool ack_ok = false;
+
+    // Pre-arm the normal PIO reply receiver before CPU sends the long packet.
+    // It will ignore the command until cpu_send_joybus_bytes() forces IRQ0
+    // at the console stop-bit HIGH interval.
+    reset_reply_capture();
+    pio_sm_put_blocking(pio, reply_sm, 8u - 1u);
+
+    uint32_t irq_state = save_and_disable_interrupts();
+
     cpu_send_joybus_bytes(cmd, sizeof(cmd));
+
+    absolute_time_t deadline = make_timeout_time_us(300u);
+
+    while (pio_sm_is_rx_fifo_empty(pio, reply_sm)) {
+        if (time_reached(deadline)) {
+            stats.reply_timeouts++;
+            last_transaction_had_reply = false;
+            break;
+        }
+
+        tight_loop_contents();
+    }
+
+    if (!pio_sm_is_rx_fifo_empty(pio, reply_sm)) {
+        ack_word = pio_sm_get(pio, reply_sm);
+        ack_ok = true;
+        last_transaction_had_reply = true;
+    }
+
+    restore_pio_after_cpu_tx();
+
+    restore_interrupts(irq_state);
+
     delay_auto_after_pak_command();
+
+    if (ack_ok) {
+        printf("PAK WRITE ACK: %02lX\n", (unsigned long)(ack_word & 0xFFu));
+    } else {
+        printf("PAK WRITE ACK timeout\n");
+    }
+
     printf("PAK WRITE command sent; AUTO poll delayed 100 ms\n");
 }
 
