@@ -108,12 +108,19 @@ _Static_assert(
 #define FLAG_ACK_REQUESTED 0x01u
 #define ALLOWED_FLAGS FLAG_ACK_REQUESTED
 
-#define MSG_HELLO          0x01u
-#define MSG_HELLO_RESP     0x81u
-#define MSG_HEARTBEAT      0x02u
-#define MSG_HEARTBEAT_RESP 0x82u
-#define MSG_INPUT_STATE    0x10u
-#define MSG_ERROR          0x7Fu
+#define MSG_HELLO             0x01u
+#define MSG_HELLO_RESP        0x81u
+#define MSG_HEARTBEAT         0x02u
+#define MSG_HEARTBEAT_RESP    0x82u
+#define MSG_INPUT_STATE       0x10u
+
+#define MSG_PAK_MOUNT         0x20u
+#define MSG_PAK_UPLOAD_CHUNK  0x21u
+#define MSG_PAK_DIRTY_REQUEST 0x22u
+#define MSG_PAK_DIRTY_CHUNK   0x23u
+#define MSG_PAK_FLUSH_ACK     0x24u
+
+#define MSG_ERROR             0x7Fu
 
 // Current firmware capability bits. These are firmware-defined until a future spec revision
 // assigns a formal capability-bit table.
@@ -121,8 +128,19 @@ _Static_assert(
 #define CAP_HOST_WATCHDOG    (1u << 1)
 #define CURRENT_CAPABILITIES (CAP_BASIC_CONTROLLER | CAP_HOST_WATCHDOG)
 
-#define ACC_NONE 0u
+#define ACC_NONE           0u
+#define ACC_CONTROLLER_PAK 1u
+#define ACC_RUMBLE_PAK     2u
+
 #define HOST_STATE_TIMEOUT_US 500000u
+
+#define MEMPAK_SIZE_BYTES 32768u
+#define MEMPAK_BLOCK_SIZE 32u
+#define MEMPAK_BLOCK_COUNT (MEMPAK_SIZE_BYTES / MEMPAK_BLOCK_SIZE)
+#define MEMPAK_DIRTY_MAP_BYTES (MEMPAK_BLOCK_COUNT / 8u)
+#define PAK_READ_REPLY_BYTES 33u
+#define PAK_ADDRESS_CRC_MASK 0x001Fu
+#define PAK_ADDRESS_DATA_MASK 0xFFE0u
 
 #define RX_STREAM_CAPACITY 300u
 #define MAX_RAW_FRAME 300u
@@ -130,7 +148,16 @@ _Static_assert(
 
 #define N64_ID0 0x05u
 #define N64_ID1 0x00u
-#define N64_STATUS_NO_PAK 0x02u
+
+#define N64_STATUS_PAK_INSERTED 0x01u
+#define N64_STATUS_NO_PAK       0x02u
+#define N64_STATUS_PAK_CHANGED  0x03u
+
+#define JOYBUS_CMD_INFO      0x00u
+#define JOYBUS_CMD_POLL      0x01u
+#define JOYBUS_CMD_PAK_READ  0x02u
+#define JOYBUS_CMD_PAK_WRITE 0x03u
+#define JOYBUS_CMD_RESET     0xFFu
 
 // HEARTBEAT_RESP per-port status bits.
 #define PORT_STATUS_CONNECTED      (1u << 0)
@@ -198,6 +225,63 @@ static uint16_t crc16_ccitt(const uint8_t *data, uint len) {
         }
     }
     return crc;
+}
+
+static uint8_t mempak_data_crc8(const uint8_t *data) {
+    // N64 Controller Pak data CRC:
+    // seed = 0x00, polynomial = 0x85, over exactly 32 bytes.
+    uint8_t crc = 0u;
+
+    for (uint i = 0; i < MEMPAK_BLOCK_SIZE; i++) {
+        crc ^= data[i];
+
+        for (uint bit = 0; bit < 8u; bit++) {
+            if ((crc & 0x80u) != 0u) {
+                crc = (uint8_t)((crc << 1) ^ 0x85u);
+            } else {
+                crc = (uint8_t)(crc << 1);
+            }
+        }
+    }
+
+    return crc;
+}
+
+static uint8_t mempak_address_checksum(uint16_t address) {
+    static const uint8_t checksum_table[11] = {
+        0x01u, // bit 15
+        0x1Au, // bit 14
+        0x0Du, // bit 13
+        0x1Cu, // bit 12
+        0x0Eu, // bit 11
+        0x07u, // bit 10
+        0x19u, // bit 9
+        0x16u, // bit 8
+        0x0Bu, // bit 7
+        0x1Fu, // bit 6
+        0x15u, // bit 5
+    };
+
+    uint8_t checksum = 0u;
+
+    for (uint i = 0; i < 11u; i++) {
+        uint bit = 15u - i;
+        if ((address & (1u << bit)) != 0u) {
+            checksum ^= checksum_table[i];
+        }
+    }
+
+    return checksum & 0x1Fu;
+}
+
+static bool mempak_address_crc_valid(uint16_t address) {
+    uint8_t provided_crc = (uint8_t)(address & PAK_ADDRESS_CRC_MASK);
+    uint8_t expected_crc = mempak_address_checksum(address);
+    return provided_crc == expected_crc;
+}
+
+static uint16_t mempak_aligned_offset(uint16_t address) {
+    return (uint16_t)(address & PAK_ADDRESS_DATA_MASK);
 }
 
 static int cobs_decode(
