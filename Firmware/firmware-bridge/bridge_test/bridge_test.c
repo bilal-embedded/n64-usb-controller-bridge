@@ -1047,6 +1047,14 @@ static void rearm_rx_sm(
     pio_sm_set_enabled(rx_pio, rx_sm, true);
 }
 
+static void pause_rx_sm(
+    PIO rx_pio,
+    uint rx_sm
+) {
+    pio_sm_set_enabled(rx_pio, rx_sm, false);
+    pio_sm_clear_fifos(rx_pio, rx_sm);
+}
+
 static void finish_joybus_reply(
     joybus_port_runtime_t *runtime,
     bool success
@@ -1126,6 +1134,14 @@ static void service_joybus_port(uint port_index) {
 
     uint32_t raw = pio_sm_get(runtime->rx_pio, runtime->rx_sm);
     uint8_t cmd = (uint8_t)(raw & 0xFFu);
+
+    // For the current spike, supported controller commands are still one-byte
+    // commands. Pause RX immediately so the streaming RX program does not
+    // accidentally sample the console stop bit as the start of another byte.
+    // Future Pak 0x02/0x03 handling will explicitly drain the remaining bytes
+    // before pausing RX.
+    pause_rx_sm(runtime->rx_pio, runtime->rx_sm);
+
     jb_cmd_total++;
 
     if (cmd == 0x00u || cmd == 0xFFu) {
