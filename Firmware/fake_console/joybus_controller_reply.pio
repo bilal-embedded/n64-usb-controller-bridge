@@ -1,39 +1,38 @@
-; joybus_controller_reply.pio - controller-side reply capture.
-;
-; CPU writes (expected_bit_count - 1) to this SM's TX FIFO.
-; The SM waits for IRQ 0 from joybus_cmd_tx, then captures the controller reply.
-; Each bit is sampled approximately 2 us after its falling edge:
-;   LOW at sample => 0
-;   HIGH at sample => 1
-;
-; After all data bits, the controller stop bit is consumed before the word is
-; pushed to the RX FIFO.
-;
-; Configure:
-;   - in_base = Joybus GPIO
-;   - shift LEFT, no autopush
-;   - 8 MHz state-machine clock
-
 .program joybus_controller_reply
 
+; Shared Joybus controller/accessory reply capture.
+;
+; TX FIFO:
+;   word 1: expected_bit_count - 1
+;
+; Supports:
+;   Identity:      24 bits
+;   Poll:          32 bits
+;   Pak write ACK: 8 bits
+;   Pak read:      264 bits = 33 bytes
+;
+; SM clock = 8 MHz.
+; Command TX PIO raises IRQ0 after console stop timing.
+; This SM waits for IRQ0, then captures reply bits.
+
 .wrap_target
-    pull block            ; OSR = expected_bit_count - 1
+    pull block
     mov x, osr
 
-    ; Ignore the console's own command. Arm at the beginning of console stop HIGH.
     wait 1 irq 0
     irq clear 0
 
 bitloop:
-    wait 0 pin 0          ; falling edge of next controller data bit
-    nop [14]              ; sample close to 2 us after falling edge
+    wait 0 pin 0
+    nop [14]
     in pins, 1
-    wait 1 pin 0          ; wait until this bit releases HIGH
+    wait 1 pin 0
     jmp x-- bitloop
 
-    ; Consume controller stop bit (LOW then released HIGH).
+    ; Controller/accessory stop bit.
     wait 0 pin 0
     wait 1 pin 0
 
+    ; Push final partial word.
     push block
 .wrap

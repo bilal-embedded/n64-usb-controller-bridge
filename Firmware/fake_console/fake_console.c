@@ -333,6 +333,113 @@ static void delay_auto_after_pak_command(void) {
     next_poll_us = now + 100000u;  // 100 ms guard window
 }
 
+static uint8_t fake_console_mempak_crc8(const uint8_t *data) {
+    uint8_t crc = 0u;
+
+    for (uint i = 0u; i < 32u; i++) {
+        for (uint8_t mask = 0x80u; mask != 0u; mask >>= 1u) {
+            bool xor_bit = ((crc & 0x80u) != 0u) != ((data[i] & mask) != 0u);
+
+            crc <<= 1;
+
+            if (xor_bit) {
+                crc ^= 0x85u;
+            }
+        }
+    }
+
+    return crc;
+}
+
+static bool joybus_transaction_pak_read(
+    const uint8_t *command_bytes,
+    uint command_len,
+    uint8_t *reply,
+    uint8_t *expected_crc_out,
+    uint32_t *raw_crc_word_out
+) {
+    if (command_bytes == NULL || reply == NULL || command_len == 0u || command_len > 35u) {
+        return false;
+    }
+
+    reset_reply_capture();
+
+    pio_sm_set_enabled(pio, command_sm, false);
+    pio_sm_clear_fifos(pio, command_sm);
+    pio_sm_restart(pio, command_sm);
+    pio_sm_clkdiv_restart(pio, command_sm);
+    pio_sm_exec(pio, command_sm, pio_encode_jmp(command_offset));
+    pio_interrupt_clear(pio, 0);
+    pio_sm_set_enabled(pio, command_sm, true);
+
+    pio_sm_put_blocking(pio, reply_sm, (33u * 8u) - 1u);
+
+    uint32_t words[10];
+    uint word_count = 0u;
+    pack_command_words(command_bytes, command_len, words, &word_count);
+
+    pio_sm_put_blocking(pio, command_sm, (command_len * 8u) - 1u);
+
+    for (uint i = 0u; i < word_count; i++) {
+        pio_sm_put_blocking(pio, command_sm, words[i]);
+    }
+
+    uint32_t rx_words[9] = {0};
+    uint rx_count = 0u;
+
+    absolute_time_t deadline = make_timeout_time_us(2500u);
+
+    while (rx_count < 9u) {
+        if (!pio_sm_is_rx_fifo_empty(pio, reply_sm)) {
+            rx_words[rx_count++] = pio_sm_get(pio, reply_sm);
+            continue;
+        }
+
+        if (time_reached(deadline)) {
+            stats.reply_timeouts++;
+            last_transaction_had_reply = false;
+            reset_reply_capture();
+            return false;
+        }
+
+        tight_loop_contents();
+    }
+
+    for (uint i = 0u; i < 8u; i++) {
+        reply[(i * 4u) + 0u] = (uint8_t)((rx_words[i] >> 24) & 0xFFu);
+        reply[(i * 4u) + 1u] = (uint8_t)((rx_words[i] >> 16) & 0xFFu);
+        reply[(i * 4u) + 2u] = (uint8_t)((rx_words[i] >> 8) & 0xFFu);
+        reply[(i * 4u) + 3u] = (uint8_t)(rx_words[i] & 0xFFu);
+    }
+
+    uint32_t raw_crc_word = rx_words[8];
+    uint8_t crc_low = (uint8_t)(raw_crc_word & 0xFFu);
+    uint8_t crc_high = (uint8_t)((raw_crc_word >> 24) & 0xFFu);
+    uint8_t expected_crc = fake_console_mempak_crc8(reply);
+
+    // Existing short-reply alignment suggests the low byte is correct.
+    // If this platform/Pio shift config puts the partial byte high, use it only
+    // when it matches the expected CRC and low byte does not.
+    uint8_t received_crc = crc_low;
+
+    if (crc_low != expected_crc && crc_high == expected_crc) {
+        received_crc = crc_high;
+    }
+
+    reply[32] = received_crc;
+
+    if (expected_crc_out != NULL) {
+        *expected_crc_out = expected_crc;
+    }
+
+    if (raw_crc_word_out != NULL) {
+        *raw_crc_word_out = raw_crc_word;
+    }
+
+    last_transaction_had_reply = true;
+    return true;
+}
+
 static void pak_read_test_once(void) {
     uint8_t cmd[3] = {
         CMD_PAK_READ,
@@ -340,9 +447,44 @@ static void pak_read_test_once(void) {
         0x00u,
     };
 
+    uint8_t reply[33] = {0};
+    uint8_t expected_crc = 0u;
+    uint32_t raw_crc_word = 0u;
+
     printf("PAK READ PIO TX: 02 00 00\n");
-    (void)joybus_transaction_bytes(cmd, sizeof(cmd), 0u, NULL);
+
+    bool ok = joybus_transaction_pak_read(
+        cmd,
+        sizeof(cmd),
+        reply,
+        &expected_crc,
+        &raw_crc_word
+    );
+
     delay_auto_after_pak_command();
+
+    if (!ok) {
+        printf("PAK READ timeout\n");
+        printf("PAK READ command sent; AUTO poll delayed 100 ms\n");
+        return;
+    }
+
+    printf("PAK READ DATA:");
+    for (uint i = 0u; i < 32u; i++) {
+        printf(" %02X", reply[i]);
+    }
+    printf("\n");
+
+    printf("PAK READ CRC: %02X\n", reply[32]);
+
+    if (reply[32] != expected_crc) {
+        printf(
+            "PAK READ CRC WARNING: expected %02X raw_crc_word=%08lX\n",
+            expected_crc,
+            (unsigned long)raw_crc_word
+        );
+    }
+
     printf("PAK READ command sent; AUTO poll delayed 100 ms\n");
 }
 
@@ -549,7 +691,7 @@ int main(void) {
     pio_sm_config reply_config =
         joybus_controller_reply_program_get_default_config(reply_offset);
     sm_config_set_in_pins(&reply_config, DATA_PIN);
-    sm_config_set_in_shift(&reply_config, false, false, 32);
+    sm_config_set_in_shift(&reply_config, false, true, 32);
     sm_config_set_clkdiv(
         &reply_config,
         (float)clock_get_hz(clk_sys) / 8000000.0f
