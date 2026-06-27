@@ -1,39 +1,47 @@
-; joybus_cmd_tx.pio - console-side Joybus command transmitter.
-;
-; Sends one 8-bit command MSB-first using open-drain pindir control.
-; At the start of the console stop HIGH interval it raises PIO IRQ 0.
-; The controller-side reply-capture state machine waits for this IRQ, so it
-; ignores our own command and arms before the controller begins its reply.
-;
-; SM clock MUST be 8 MHz. 1 us = 8 cycles.
-
 .program joybus_cmd_tx
 
+; Shared variable-length Joybus console command transmitter.
+;
+; Same program name as old joybus_cmd_tx, so no extra PIO program is loaded.
+;
+; TX FIFO:
+;   word 1: total_bit_count - 1
+;   word 2..N: command bytes, left-justified, MSB-first
+;
+; Examples:
+;   identify/poll/reset: 1 byte
+;   Pak read:            3 bytes
+;   Pak write:           35 bytes
+;
+; SM clock = 8 MHz.
+; Joybus bit timing:
+;   1-bit: LOW 1 us, HIGH 3 us
+;   0-bit: LOW 3 us, HIGH 1 us
+; Console stop: LOW 1 us, release HIGH, then IRQ0 after stop-high guard.
+
 .wrap_target
-    pull block            ; command byte is in bits 31..24
-    set x, 7              ; 8 bits
+    pull block
+    out x, 32
 
 bitloop:
-    out y, 1              ; next bit, MSB first
-    jmp !y do_zero
+    out y, 1
+    jmp !y zero_bit
 
-do_one:
-    set pindirs, 1 [7]    ; LOW 1 us
-    set pindirs, 0 [19]   ; HIGH approximately 3 us including loop overhead
+one_bit:
+    set pindirs, 1 [7]
+    set pindirs, 0 [19]
     jmp bit_done
 
-do_zero:
-    set pindirs, 1 [23]   ; LOW 3 us
-    set pindirs, 0 [4]    ; HIGH approximately 1 us including loop overhead
+zero_bit:
+    set pindirs, 1 [23]
+    set pindirs, 0 [4]
 
 bit_done:
     jmp x-- bitloop
 
-    ; Final data bit is missing two loop-overhead cycles.
+    ; Keep original proven console stop / reply-arm timing.
     nop [1]
-
-    ; Console stop: 1 us LOW, then 2 us HIGH.
     set pindirs, 1 [7]
-    set pindirs, 0        ; release line immediately
-    irq 0 [14]            ; arm reply capture and complete the 2 us HIGH interval
+    set pindirs, 0
+    irq 0 [14]
 .wrap

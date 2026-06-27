@@ -135,17 +135,102 @@ static void reset_reply_capture(void) {
     pio_interrupt_clear(pio, 0);
 }
 
-static bool joybus_transaction(uint8_t command, uint expected_bits, uint32_t *reply_word) {
-    if (expected_bits == 0u || expected_bits > 32u || reply_word == NULL) {
+static void pack_command_words(
+    const uint8_t *bytes,
+    uint byte_count,
+    uint32_t *words,
+    uint *word_count
+) {
+    uint out_words = 0u;
+    uint32_t word = 0u;
+    uint bit_pos = 31u;
+
+    for (uint i = 0u; i < byte_count; i++) {
+        for (int bit = 7; bit >= 0; bit--) {
+            if ((bytes[i] & (1u << bit)) != 0u) {
+                word |= (1u << bit_pos);
+            }
+
+            if (bit_pos == 0u) {
+                words[out_words++] = word;
+                word = 0u;
+                bit_pos = 31u;
+            } else {
+                bit_pos--;
+            }
+        }
+    }
+
+    if (bit_pos != 31u) {
+        words[out_words++] = word;
+    }
+
+    *word_count = out_words;
+}
+
+static bool joybus_transaction_bytes(
+    const uint8_t *command_bytes,
+    uint command_len,
+    uint expected_bits,
+    uint32_t *reply_word
+) {
+    if (command_bytes == NULL || command_len == 0u || command_len > 35u) {
+        return false;
+    }
+
+    if (expected_bits > 32u) {
+        return false;
+    }
+
+    if (expected_bits > 0u && reply_word == NULL) {
         return false;
     }
 
     reset_reply_capture();
 
-    pio_sm_put_blocking(pio, reply_sm, expected_bits - 1u);
-    pio_sm_put_blocking(pio, command_sm, ((uint32_t)command) << 24);
+    pio_sm_set_enabled(pio, command_sm, false);
+    pio_sm_clear_fifos(pio, command_sm);
+    pio_sm_restart(pio, command_sm);
+    pio_sm_clkdiv_restart(pio, command_sm);
+    pio_sm_exec(pio, command_sm, pio_encode_jmp(command_offset));
+    pio_interrupt_clear(pio, 0);
+    pio_sm_set_enabled(pio, command_sm, true);
 
-    absolute_time_t deadline = make_timeout_time_us(REPLY_TIMEOUT_US);
+    if (expected_bits > 0u) {
+        pio_sm_put_blocking(pio, reply_sm, expected_bits - 1u);
+    }
+
+    uint32_t words[10];
+    uint word_count = 0u;
+    pack_command_words(command_bytes, command_len, words, &word_count);
+
+    pio_sm_put_blocking(pio, command_sm, (command_len * 8u) - 1u);
+
+    for (uint i = 0u; i < word_count; i++) {
+        pio_sm_put_blocking(pio, command_sm, words[i]);
+    }
+
+    uint command_time_us = (command_len * 8u * 4u) + 80u;
+
+    if (expected_bits == 0u) {
+        absolute_time_t tx_deadline = make_timeout_time_us(command_time_us);
+
+        while (!pio_interrupt_get(pio, 0)) {
+            if (time_reached(tx_deadline)) {
+                last_transaction_had_reply = false;
+                return false;
+            }
+
+            tight_loop_contents();
+        }
+
+        pio_interrupt_clear(pio, 0);
+        last_transaction_had_reply = false;
+        return true;
+    }
+
+    absolute_time_t deadline =
+        make_timeout_time_us(command_time_us + REPLY_TIMEOUT_US + 300u);
 
     while (pio_sm_is_rx_fifo_empty(pio, reply_sm)) {
         if (time_reached(deadline)) {
@@ -154,12 +239,21 @@ static bool joybus_transaction(uint8_t command, uint expected_bits, uint32_t *re
             reset_reply_capture();
             return false;
         }
+
         tight_loop_contents();
     }
 
     *reply_word = pio_sm_get(pio, reply_sm);
     last_transaction_had_reply = true;
     return true;
+}
+
+static bool joybus_transaction(
+    uint8_t command,
+    uint expected_bits,
+    uint32_t *reply_word
+) {
+    return joybus_transaction_bytes(&command, 1u, expected_bits, reply_word);
 }
 
 static bool identify_once(uint8_t command, bool print_result) {
@@ -225,120 +319,6 @@ static bool poll_once(bool print_result) {
 }
 
 
-static void restore_pio_after_cpu_tx(void) {
-    pio_gpio_init(pio, DATA_PIN);
-
-    pio_sm_set_enabled(pio, command_sm, false);
-    pio_sm_clear_fifos(pio, command_sm);
-    pio_sm_restart(pio, command_sm);
-    pio_sm_clkdiv_restart(pio, command_sm);
-    pio_sm_exec(pio, command_sm, pio_encode_jmp(command_offset));
-    pio_sm_set_enabled(pio, command_sm, true);
-
-    reset_reply_capture();
-}
-
-static void cpu_release_line(void) {
-    gpio_set_dir(DATA_PIN, false);
-}
-
-static void cpu_drive_low(void) {
-    gpio_put(DATA_PIN, 0);
-    gpio_set_dir(DATA_PIN, true);
-}
-
-static void cpu_send_joybus_bit(bool bit_is_one) {
-    if (bit_is_one) {
-        cpu_drive_low();
-        busy_wait_us(1);
-        cpu_release_line();
-        busy_wait_us(3);
-    } else {
-        cpu_drive_low();
-        busy_wait_us(3);
-        cpu_release_line();
-        busy_wait_us(1);
-    }
-}
-
-static void cpu_send_joybus_bytes(const uint8_t *bytes, uint byte_count) {
-    if (bytes == NULL || byte_count == 0u) {
-        return;
-    }
-
-    pio_sm_set_enabled(pio, command_sm, false);
-    pio_sm_clear_fifos(pio, command_sm);
-
-    // Do not disable/clear reply_sm here.
-    // For long CPU-bitbang Pak commands, reply_sm is pre-armed before TX
-    // and waits for IRQ0 to begin capturing the controller/accessory reply.
-    gpio_set_function(DATA_PIN, GPIO_FUNC_SIO);
-    gpio_put(DATA_PIN, 0);
-    cpu_release_line();
-    busy_wait_us(20);
-
-    for (uint i = 0; i < byte_count; i++) {
-        for (int bit = 7; bit >= 0; bit--) {
-            cpu_send_joybus_bit((bytes[i] & (1u << bit)) != 0u);
-        }
-    }
-
-    // Console stop bit: approx 1 us LOW then release.
-    cpu_drive_low();
-    busy_wait_us(1);
-    cpu_release_line();
-
-    // Hand pin back to PIO input and emulate the IRQ normally produced by
-    // joybus_cmd_tx.pio at the start of the console stop-bit HIGH interval.
-    // The reply PIO waits for this IRQ before capturing the accessory reply.
-    pio_gpio_init(pio, DATA_PIN);
-    pio->irq_force = 1u << 0;
-}
-
-static bool cpu_read_joybus_reply_byte(uint8_t *reply, uint timeout_us) {
-    if (reply == NULL) {
-        return false;
-    }
-
-    uint8_t value = 0u;
-    absolute_time_t deadline = make_timeout_time_us(timeout_us);
-
-    for (uint bit = 0; bit < 8u; bit++) {
-        // Wait for controller/device to start this reply bit by pulling LOW.
-        while (gpio_get(DATA_PIN) != 0) {
-            if (time_reached(deadline)) {
-                stats.reply_timeouts++;
-                last_transaction_had_reply = false;
-                return false;
-            }
-            tight_loop_contents();
-        }
-
-        // Joybus bit sample point:
-        // 1-bit is LOW ~1 us then HIGH, 0-bit is LOW ~3 us.
-        // Sampling around 2 us after falling edge distinguishes both.
-        busy_wait_us(2);
-
-        bool sampled_high = gpio_get(DATA_PIN) != 0;
-        value = (uint8_t)((value << 1) | (sampled_high ? 1u : 0u));
-
-        // Wait for line to return HIGH before next bit.
-        while (gpio_get(DATA_PIN) == 0) {
-            if (time_reached(deadline)) {
-                stats.reply_timeouts++;
-                last_transaction_had_reply = false;
-                return false;
-            }
-            tight_loop_contents();
-        }
-    }
-
-    *reply = value;
-    last_transaction_had_reply = true;
-    return true;
-}
-
-
 static void delay_auto_after_pak_command(void) {
     // The fake-console Pak spike currently sends 0x02/0x03 but does not
     // wait for a real Pak reply yet.
@@ -360,9 +340,8 @@ static void pak_read_test_once(void) {
         0x00u,
     };
 
-    printf("PAK READ CPU TX: 02 00 00\n");
-    cpu_send_joybus_bytes(cmd, sizeof(cmd));
-    restore_pio_after_cpu_tx();
+    printf("PAK READ PIO TX: 02 00 00\n");
+    (void)joybus_transaction_bytes(cmd, sizeof(cmd), 0u, NULL);
     delay_auto_after_pak_command();
     printf("PAK READ command sent; AUTO poll delayed 100 ms\n");
 }
@@ -373,46 +352,14 @@ static void pak_write_test_once(void) {
     cmd[1] = 0x00u;
     cmd[2] = 0x00u;
 
-    for (uint i = 0; i < 32u; i++) {
+    for (uint i = 0u; i < 32u; i++) {
         cmd[3u + i] = (uint8_t)i;
     }
 
-    printf("PAK WRITE CPU TX: 03 00 00 + 32 data bytes\n");
+    printf("PAK WRITE PIO TX: 03 00 00 + 32 data bytes\n");
 
     uint32_t ack_word = 0u;
-    bool ack_ok = false;
-
-    // Pre-arm the normal PIO reply receiver before CPU sends the long packet.
-    // It will ignore the command until cpu_send_joybus_bytes() forces IRQ0
-    // at the console stop-bit HIGH interval.
-    reset_reply_capture();
-    pio_sm_put_blocking(pio, reply_sm, 8u - 1u);
-
-    uint32_t irq_state = save_and_disable_interrupts();
-
-    cpu_send_joybus_bytes(cmd, sizeof(cmd));
-
-    absolute_time_t deadline = make_timeout_time_us(300u);
-
-    while (pio_sm_is_rx_fifo_empty(pio, reply_sm)) {
-        if (time_reached(deadline)) {
-            stats.reply_timeouts++;
-            last_transaction_had_reply = false;
-            break;
-        }
-
-        tight_loop_contents();
-    }
-
-    if (!pio_sm_is_rx_fifo_empty(pio, reply_sm)) {
-        ack_word = pio_sm_get(pio, reply_sm);
-        ack_ok = true;
-        last_transaction_had_reply = true;
-    }
-
-    restore_pio_after_cpu_tx();
-
-    restore_interrupts(irq_state);
+    bool ack_ok = joybus_transaction_bytes(cmd, sizeof(cmd), 8u, &ack_word);
 
     delay_auto_after_pak_command();
 
@@ -424,7 +371,6 @@ static void pak_write_test_once(void) {
 
     printf("PAK WRITE command sent; AUTO poll delayed 100 ms\n");
 }
-
 
 static void enter_searching(uint64_t now, const char *reason, bool count_disconnect) {
     if (count_disconnect && state == STATE_CONNECTED) {
@@ -591,7 +537,8 @@ int main(void) {
     pio_sm_config command_config =
         joybus_cmd_tx_program_get_default_config(command_offset);
     sm_config_set_set_pins(&command_config, DATA_PIN, 1);
-    sm_config_set_out_shift(&command_config, false, false, 32);
+    sm_config_set_out_shift(&command_config, false, true, 32);
+    sm_config_set_fifo_join(&command_config, PIO_FIFO_JOIN_TX);
     sm_config_set_clkdiv(
         &command_config,
         (float)clock_get_hz(clk_sys) / 8000000.0f
