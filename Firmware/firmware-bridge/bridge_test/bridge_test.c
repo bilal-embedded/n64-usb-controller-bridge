@@ -127,7 +127,8 @@ _Static_assert(
 // assigns a formal capability-bit table.
 #define CAP_BASIC_CONTROLLER (1u << 0)
 #define CAP_HOST_WATCHDOG    (1u << 1)
-#define CURRENT_CAPABILITIES (CAP_BASIC_CONTROLLER | CAP_HOST_WATCHDOG)
+#define CAP_CONTROLLER_PAK   (1u << 2)
+#define CURRENT_CAPABILITIES (CAP_BASIC_CONTROLLER | CAP_HOST_WATCHDOG | CAP_CONTROLLER_PAK)
 
 #define ACC_NONE           0u
 #define ACC_CONTROLLER_PAK 1u
@@ -696,6 +697,84 @@ static void send_heartbeat_response(uint16_t seq) {
     );
 }
 
+static bool pak_dirty_block_is_set(uint port, uint block) {
+    if (!pak_port_valid(port) || block >= MEMPAK_BLOCK_COUNT) {
+        return false;
+    }
+
+    uint byte_index = block / 8u;
+    uint bit_index = block % 8u;
+    uint8_t mask = (uint8_t)(1u << bit_index);
+
+    return (pak_dirty_map[port][byte_index] & mask) != 0u;
+}
+
+static void clear_pak_dirty_state(uint port) {
+    if (!pak_port_valid(port)) {
+        return;
+    }
+
+    memset(pak_dirty_map[port], 0, sizeof(pak_dirty_map[port]));
+    __dmb();
+    pak_dirty_count[port] = 0u;
+}
+
+static bool send_pak_dirty_chunk(
+    uint port,
+    uint16_t seq,
+    uint16_t offset
+) {
+    if (!pak_port_valid(port)) {
+        return false;
+    }
+
+    if ((offset & (MEMPAK_BLOCK_SIZE - 1u)) != 0u) {
+        return false;
+    }
+
+    if ((uint32_t)offset + MEMPAK_BLOCK_SIZE > MEMPAK_SIZE_BYTES) {
+        return false;
+    }
+
+    uint8_t payload[3u + MEMPAK_BLOCK_SIZE];
+
+    payload[0] = (uint8_t)(offset & 0xFFu);
+    payload[1] = (uint8_t)(offset >> 8);
+    payload[2] = MEMPAK_BLOCK_SIZE;
+
+    memcpy(payload + 3u, &mempak[port][offset], MEMPAK_BLOCK_SIZE);
+
+    return send_protocol_frame(
+        MSG_PAK_DIRTY_CHUNK,
+        (uint8_t)port,
+        seq,
+        payload,
+        sizeof(payload)
+    );
+}
+
+static void send_pak_dirty_chunks(uint port, uint16_t seq) {
+    if (!pak_port_valid(port)) {
+        return;
+    }
+
+    if (!pak_is_mounted(port)) {
+        return;
+    }
+
+    for (uint block = 0u; block < MEMPAK_BLOCK_COUNT; block++) {
+        if (!pak_dirty_block_is_set(port, block)) {
+            continue;
+        }
+
+        uint16_t offset = (uint16_t)(block * MEMPAK_BLOCK_SIZE);
+
+        if (!send_pak_dirty_chunk(port, seq, offset)) {
+            return;
+        }
+    }
+}
+
 static uint8_t identity_status_from_accessory(uint8_t accessory) {
     switch (accessory) {
         case ACC_NONE:
@@ -980,6 +1059,52 @@ static void handle_valid_frame(const uint8_t *frame, uint len) {
             pkt_ok++;
             return;
         }
+
+        case MSG_PAK_DIRTY_REQUEST:
+            if (port >= IMPLEMENTED_PORT_COUNT) {
+                pkt_bad++;
+                send_error(seq, port, msg_type, ERR_INVALID_PORT, port);
+                return;
+            }
+
+            if (payload_len != 0u) {
+                pkt_bad++;
+                send_error(
+                    seq,
+                    port,
+                    msg_type,
+                    ERR_INVALID_PAYLOAD_LENGTH,
+                    (uint8_t)payload_len
+                );
+                return;
+            }
+
+            pkt_ok++;
+            send_pak_dirty_chunks(port, seq);
+            return;
+
+        case MSG_PAK_FLUSH_ACK:
+            if (port >= IMPLEMENTED_PORT_COUNT) {
+                pkt_bad++;
+                send_error(seq, port, msg_type, ERR_INVALID_PORT, port);
+                return;
+            }
+
+            if (payload_len != 0u) {
+                pkt_bad++;
+                send_error(
+                    seq,
+                    port,
+                    msg_type,
+                    ERR_INVALID_PAYLOAD_LENGTH,
+                    (uint8_t)payload_len
+                );
+                return;
+            }
+
+            clear_pak_dirty_state(port);
+            pkt_ok++;
+            return;
 
         default:
             pkt_bad++;
