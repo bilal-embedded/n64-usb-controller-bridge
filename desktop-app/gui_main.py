@@ -53,6 +53,7 @@ from mapping_model import (
     MappingModel,
 )
 from n64_link import (
+    ACC_CONTROLLER_PAK,
     ACC_NONE,
     MEMPAK_SIZE_BYTES,
     MSG_ERROR,
@@ -119,21 +120,24 @@ class PortSettingsDialog(QDialog):
         )
         option_row.addWidget(self.enabled_checkbox)
 
-        option_row.addWidget(QLabel("Accessory:"))
+        option_row.addWidget(QLabel("Accessory (auto):"))
         self.accessory_box = QComboBox()
         self.accessory_box.addItem(
             "None",
             ACC_NONE,
         )
         self.accessory_box.addItem(
-            "Controller Pak (load save file below)",
-            1,
+            "Controller Pak",
+            ACC_CONTROLLER_PAK,
         )
         accessory_index = self.accessory_box.findData(
             self.model.accessory_mode
         )
         if accessory_index >= 0:
             self.accessory_box.setCurrentIndex(accessory_index)
+        self.accessory_box.setToolTip(
+            "Accessory mode is automatic: Load to Pico sets Controller Pak; Clear sets None."
+        )
         self.accessory_box.setEnabled(False)
         option_row.addWidget(self.accessory_box)
         option_row.addStretch()
@@ -278,6 +282,7 @@ class PortSettingsDialog(QDialog):
 
         self.enabled_checkbox.setEnabled(supported)
         self.device_box.setEnabled(supported)
+        self.accessory_box.setEnabled(False)
         self.table.setEnabled(supported)
         self.rescan_button.setEnabled(supported)
         self.pak_group.setEnabled(supported)
@@ -314,6 +319,50 @@ class PortSettingsDialog(QDialog):
                 self.model.binding_text(target)
             )
 
+    def _accessory_changed(self, index):
+        mode = self.accessory_box.itemData(index)
+
+        if mode is None:
+            return
+
+        self.model.accessory_mode = int(mode)
+
+        if self.model.accessory_mode == ACC_CONTROLLER_PAK:
+            if self.model.pak_file_path:
+                self.pak_status_label.setText(
+                    "Pak status: Controller Pak selected; click Load to Pico before starting/resetting the N64 game"
+                )
+                self.clear_binding_status(
+                    "Controller Pak selected. Load the .mpk to Pico before starting/resetting the N64 game."
+                )
+            else:
+                self.pak_status_label.setText(
+                    "Pak status: Controller Pak selected; choose a 32 KB .mpk file and click Load to Pico"
+                )
+                self.clear_binding_status(
+                    "Controller Pak selected. Choose a .mpk file and click Load to Pico before game start/reset."
+                )
+        else:
+            self.pak_status_label.setText(
+                "Pak status: accessory mode None"
+            )
+
+            redetecting = self.main_window.request_port_redetect(
+                self.runtime.port_id,
+                f"Accessory mode set to None on Port {self.runtime.port_id + 1}; briefly reconnecting port",
+            )
+
+            if redetecting:
+                self.clear_binding_status(
+                    "Accessory mode set to None. Port is briefly reconnecting so the console can re-identify."
+                )
+            else:
+                self.clear_binding_status(
+                    "Accessory mode set to None"
+                )
+
+        self.main_window.update_port_cards()
+
     def _pak_path_changed(self, text):
         self.model.pak_file_path = str(text or "").strip()
         self.main_window.update_port_cards()
@@ -325,7 +374,7 @@ class PortSettingsDialog(QDialog):
 
         if self.model.pak_file_path:
             self.pak_status_label.setText(
-                "Pak status: save file selected; click Load to Pico"
+                "Pak status: save file selected; click Load to Pico to enable Controller Pak"
             )
         else:
             self.pak_status_label.setText(
@@ -342,7 +391,7 @@ class PortSettingsDialog(QDialog):
         if path:
             self.model.pak_file_path = path
             self.refresh_pak_controls()
-            self.clear_binding_status(f"Selected Pak file: {path}; click Load to Pico")
+            self.clear_binding_status(f"Selected Pak file: {path}; click Load to Pico to enable Controller Pak")
             self.main_window.update_port_cards()
 
     def load_pak_to_pico(self):
@@ -416,12 +465,33 @@ class PortSettingsDialog(QDialog):
         finally:
             self.pak_load_button.setEnabled(True)
 
-        self.pak_status_label.setText(
-            "Pak status: mounted/uploaded to Pico RAM"
+        self.model.accessory_mode = ACC_CONTROLLER_PAK
+        accessory_index = self.accessory_box.findData(ACC_CONTROLLER_PAK)
+        if accessory_index >= 0:
+            self.accessory_box.blockSignals(True)
+            self.accessory_box.setCurrentIndex(accessory_index)
+            self.accessory_box.blockSignals(False)
+
+        redetecting = self.main_window.request_port_redetect(
+            self.runtime.port_id,
+            f"Controller Pak loaded on Port {self.runtime.port_id + 1}; briefly reconnecting port for console re-detect",
         )
-        self.clear_binding_status(
-            f"Loaded Controller Pak to Port {self.runtime.port_id + 1}: {pak_path}"
-        )
+
+        if redetecting:
+            self.pak_status_label.setText(
+                "Pak status: mounted/uploaded to Pico RAM. Port is briefly reconnecting so the console can re-identify the Pak."
+            )
+            self.clear_binding_status(
+                f"Loaded Controller Pak to Port {self.runtime.port_id + 1}: {pak_path}. Wait for the port to re-enable."
+            )
+        else:
+            self.pak_status_label.setText(
+                "Pak status: mounted/uploaded to Pico RAM. Enable the port before starting/resetting the N64 game."
+            )
+            self.clear_binding_status(
+                f"Loaded Controller Pak to Port {self.runtime.port_id + 1}: {pak_path}. Start/reset the N64 game after enabling."
+            )
+
         self.main_window.statusBar().showMessage(
             f"Controller Pak loaded to Port {self.runtime.port_id + 1}"
         )
@@ -546,8 +616,30 @@ class PortSettingsDialog(QDialog):
 
     def clear_pak_file(self):
         self.model.pak_file_path = ""
+        self.model.accessory_mode = ACC_NONE
+
+        accessory_index = self.accessory_box.findData(ACC_NONE)
+        if accessory_index >= 0:
+            self.accessory_box.blockSignals(True)
+            self.accessory_box.setCurrentIndex(accessory_index)
+            self.accessory_box.blockSignals(False)
+
         self.refresh_pak_controls()
-        self.clear_binding_status("Controller Pak file cleared")
+
+        redetecting = self.main_window.request_port_redetect(
+            self.runtime.port_id,
+            f"Controller Pak cleared on Port {self.runtime.port_id + 1}; briefly reconnecting port",
+        )
+
+        if redetecting:
+            self.clear_binding_status(
+                "Controller Pak file cleared; accessory mode set to None. Port is briefly reconnecting."
+            )
+        else:
+            self.clear_binding_status(
+                "Controller Pak file cleared; accessory mode set to None"
+            )
+
         self.main_window.update_port_cards()
 
     def _device_changed(self, index):
@@ -982,6 +1074,44 @@ class MainWindow(QMainWindow):
                 checkbox.blockSignals(True)
                 checkbox.setChecked(wanted_checked)
                 checkbox.blockSignals(False)
+
+    def request_port_redetect(self, port_id, message=""):
+        runtime = self.ports[port_id]
+
+        if (
+            not self.link
+            or not runtime.supported
+            or not runtime.model.enabled
+        ):
+            return False
+
+        runtime.model.enabled = False
+        self._sync_port_enable_widgets(runtime)
+        self.update_port_cards()
+
+        self.statusBar().showMessage(
+            message
+            or f"Port {port_id + 1}: briefly disconnected for console re-detect"
+        )
+
+        def restore_port():
+            if not self.link or not runtime.supported:
+                return
+
+            runtime.model.enabled = True
+            self._sync_port_enable_widgets(runtime)
+            self.update_port_cards()
+            self.statusBar().showMessage(
+                f"Port {port_id + 1}: re-enabled; console should re-identify"
+            )
+
+            if runtime.settings_dialog:
+                runtime.settings_dialog.clear_binding_status(
+                    "Port re-enabled. If the game does not detect the Pak, reset/restart the game."
+                )
+
+        QTimer.singleShot(1000, restore_port)
+        return True
 
     def set_port_enabled(self, port_id, enabled):
         runtime = self.ports[port_id]

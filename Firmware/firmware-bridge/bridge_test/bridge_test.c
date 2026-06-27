@@ -777,14 +777,11 @@ static void send_pak_dirty_chunks(uint port, uint16_t seq) {
 
 static uint8_t identity_status_from_accessory(uint8_t accessory) {
     switch (accessory) {
-        case ACC_NONE:
-            return N64_STATUS_NO_PAK;
+        case ACC_CONTROLLER_PAK:
+            return N64_STATUS_PAK_INSERTED;
 
+        case ACC_NONE:
         default:
-            // TODO(Pak): Add Controller Pak and Rumble Pak identity-status
-            // mappings only after their Joybus command paths are implemented.
-            // Until then, unsupported accessory modes are rejected before
-            // publish_port_state() is called.
             return N64_STATUS_NO_PAK;
     }
 }
@@ -947,7 +944,19 @@ static void handle_valid_frame(const uint8_t *frame, uint len) {
                 return;
             }
 
-            if (accessory != ACC_NONE) {
+            if (accessory == ACC_CONTROLLER_PAK) {
+                if (connected != 0u && !pak_is_mounted(port)) {
+                    pkt_bad++;
+                    send_error(
+                        seq,
+                        port,
+                        msg_type,
+                        ERR_INVALID_PAYLOAD,
+                        accessory
+                    );
+                    return;
+                }
+            } else if (accessory != ACC_NONE) {
                 pkt_bad++;
                 send_error(
                     seq,
@@ -1587,10 +1596,22 @@ static void service_joybus_port(uint port_index) {
             return;
         }
 
+        uint32_t identity_word = build_identity_reply_word(meta);
+        uint8_t identity_status =
+            (uint8_t)((meta >> 16) & 0xFFu);
+
+        if (identity_status == N64_STATUS_PAK_INSERTED &&
+            !pak_is_mounted(port_index)) {
+            identity_word =
+                ((uint32_t)N64_ID0 << 24) |
+                ((uint32_t)N64_ID1 << 16) |
+                ((uint32_t)N64_STATUS_NO_PAK << 8);
+        }
+
         start_joybus_reply(
             runtime,
             24u,
-            build_identity_reply_word(meta),
+            identity_word,
             JOYBUS_REPLY_IDENTITY
         );
         return;
