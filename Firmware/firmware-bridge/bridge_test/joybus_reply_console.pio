@@ -1,14 +1,19 @@
 .program joybus_reply_console
 
-; Variable-length Joybus controller reply transmitter.
+; Shared variable-length Joybus reply transmitter.
 ;
-; TX FIFO receives TWO words:
-;   word 1: (number_of_bits - 1) stored in bits 31..27
-;   word 2: reply data, left-justified and sent MSB-first
+; This replaces the old <=32-bit reply program with a streaming superset.
+; It is still named joybus_reply_console so no extra PIO program is loaded.
+;
+; TX FIFO receives:
+;   word 1: total_bit_count - 1
+;   word 2..N: reply data, left-justified, MSB-first
 ;
 ; Examples:
-;   identity 24 bits: count=23, data=0x05000200
-;   poll     32 bits: count=31, data=0x80000000
+;   Pak write ACK: 8 bits, 1 data word
+;   Identity:      24 bits, 1 data word
+;   Poll:          32 bits, 1 data word
+;   Pak read:      264 bits, 9 data words
 ;
 ; SM clock = 8 MHz:
 ;   1-bit: LOW 1 us, HIGH 3 us
@@ -16,33 +21,29 @@
 ;   controller stop: LOW 2 us, then release HIGH
 
 .wrap_target
-    pull block              ; get bit-count word
-    out x, 5                ; X = number_of_bits - 1
-
-    pull block              ; get left-justified reply data
+    pull block              ; get bit_count - 1
+    out x, 32               ; X = bit_count - 1; autopull loads first data word
 
 bitloop:
-    out y, 1                ; next bit, MSB first
+    out y, 1                ; next data bit, MSB first
     jmp !y zero_bit
 
 one_bit:
-    set pindirs, 1 [7]      ; drive LOW: 8 cycles = 1 us
-    set pindirs, 0 [19]     ; release HIGH; loop overhead completes 3 us
+    set pindirs, 1 [7]      ; LOW 1 us
+    set pindirs, 0 [19]     ; HIGH/released 3 us
     jmp bit_done
 
 zero_bit:
-    set pindirs, 1 [23]     ; drive LOW: 24 cycles = 3 us
-    set pindirs, 0 [4]      ; release HIGH; loop overhead completes 1 us
+    set pindirs, 1 [23]     ; LOW 3 us
+    set pindirs, 0 [4]      ; HIGH/released 1 us
 
 bit_done:
     jmp x-- bitloop
 
-    ; Restore the loop-overhead cycles missing after the final data bit.
     nop [1]
 
-    set pindirs, 1 [15]     ; controller stop LOW = 2 us
-    set pindirs, 0          ; release bus HIGH
+    set pindirs, 1 [15]     ; stop LOW 2 us
+    set pindirs, 0          ; release HIGH
 
-    ; Signal CPU that the complete reply has finished.
     irq 0 rel
 .wrap

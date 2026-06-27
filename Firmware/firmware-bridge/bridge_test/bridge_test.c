@@ -1251,12 +1251,51 @@ static void start_joybus_reply(
     pio_sm_clear_fifos(runtime->rx_pio, runtime->rx_sm);
     pio_interrupt_clear(runtime->tx_pio, runtime->tx_sm);
 
-    uint32_t count_word = (uint32_t)(bit_count - 1u) << 27;
+    uint32_t count_word = (uint32_t)(bit_count - 1u);
     pio_sm_put_blocking(runtime->tx_pio, runtime->tx_sm, count_word);
     pio_sm_put_blocking(runtime->tx_pio, runtime->tx_sm, reply_word);
 
     runtime->reply_kind = reply_kind;
     runtime->tx_deadline = make_timeout_time_us(500);
+    runtime->service_state = JOYBUS_PORT_SENDING;
+}
+
+
+static void start_joybus_reply_bytes(
+    joybus_port_runtime_t *runtime,
+    const uint8_t *data,
+    uint byte_count,
+    joybus_reply_kind_t reply_kind
+) {
+    if (runtime == NULL || data == NULL || byte_count == 0u) {
+        return;
+    }
+
+    uint bit_count = byte_count * 8u;
+
+    pio_sm_set_enabled(runtime->rx_pio, runtime->rx_sm, false);
+    pio_sm_clear_fifos(runtime->rx_pio, runtime->rx_sm);
+    pio_interrupt_clear(runtime->tx_pio, runtime->tx_sm);
+    pio_sm_clear_fifos(runtime->tx_pio, runtime->tx_sm);
+
+    pio_sm_put_blocking(runtime->tx_pio, runtime->tx_sm, bit_count - 1u);
+
+    for (uint index = 0u; index < byte_count; index += 4u) {
+        uint32_t word = 0u;
+
+        for (uint j = 0u; j < 4u; j++) {
+            word <<= 8;
+
+            if ((index + j) < byte_count) {
+                word |= data[index + j];
+            }
+        }
+
+        pio_sm_put_blocking(runtime->tx_pio, runtime->tx_sm, word);
+    }
+
+    runtime->reply_kind = reply_kind;
+    runtime->tx_deadline = make_timeout_time_us(2500);
     runtime->service_state = JOYBUS_PORT_SENDING;
 }
 
@@ -1300,7 +1339,36 @@ static void service_joybus_port(uint port_index) {
 
         if (cmd == JOYBUS_CMD_PAK_READ) {
             jb_pak_read_rx++;
-            rearm_rx_sm(runtime->rx_pio, runtime->rx_sm, runtime->rx_offset);
+
+            uint16_t pak_address =
+                ((uint16_t)extra[0] << 8) | (uint16_t)extra[1];
+
+            uint8_t *reply = pak_response_buffer[port_index];
+            memset(reply, 0, PAK_READ_REPLY_BYTES);
+
+            bool valid_address = mempak_address_crc_valid(pak_address);
+            uint16_t offset = mempak_aligned_offset(pak_address);
+
+            if (valid_address &&
+                pak_is_mounted(port_index) &&
+                ((uint32_t)offset + MEMPAK_BLOCK_SIZE <= MEMPAK_SIZE_BYTES)) {
+                __dmb();
+                memcpy(reply, &mempak[port_index][offset], MEMPAK_BLOCK_SIZE);
+                reply[MEMPAK_BLOCK_SIZE] = mempak_data_crc8(reply);
+            } else {
+                reply[MEMPAK_BLOCK_SIZE] = 0xFFu;
+
+                if (!valid_address) {
+                    jb_pak_addr_crc_bad++;
+                }
+            }
+
+            start_joybus_reply_bytes(
+                runtime,
+                reply,
+                PAK_READ_REPLY_BYTES,
+                JOYBUS_REPLY_NONE
+            );
             return;
         }
 
@@ -1437,7 +1505,8 @@ static void init_joybus_port(
         joybus_reply_console_program_get_default_config(tx_offset);
 
     sm_config_set_set_pins(&tx_config, data_pin, 1);
-    sm_config_set_out_shift(&tx_config, false, false, 32);
+    sm_config_set_out_shift(&tx_config, false, true, 32);
+    sm_config_set_fifo_join(&tx_config, PIO_FIFO_JOIN_TX);
     sm_config_set_clkdiv(
         &tx_config,
         (float)clock_get_hz(clk_sys) / 8000000.0f
