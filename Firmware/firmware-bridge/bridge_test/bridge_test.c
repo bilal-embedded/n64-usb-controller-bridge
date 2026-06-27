@@ -1299,6 +1299,54 @@ static void start_joybus_reply_bytes(
     runtime->service_state = JOYBUS_PORT_SENDING;
 }
 
+static void start_pak_read_reply_fast(
+    joybus_port_runtime_t *runtime,
+    const uint8_t *data
+) {
+    if (runtime == NULL) {
+        return;
+    }
+
+    pio_sm_set_enabled(runtime->rx_pio, runtime->rx_sm, false);
+    pio_sm_clear_fifos(runtime->rx_pio, runtime->rx_sm);
+    pio_interrupt_clear(runtime->tx_pio, runtime->tx_sm);
+    pio_sm_clear_fifos(runtime->tx_pio, runtime->tx_sm);
+
+    runtime->reply_kind = JOYBUS_REPLY_NONE;
+    runtime->tx_deadline = make_timeout_time_us(2500);
+    runtime->service_state = JOYBUS_PORT_SENDING;
+
+    // Start Pak READ reply as early as possible.
+    pio_sm_put_blocking(
+        runtime->tx_pio,
+        runtime->tx_sm,
+        (PAK_READ_REPLY_BYTES * 8u) - 1u
+    );
+
+    // Push first 32 data bytes as 8 words.
+    // If data == NULL, reply is 32 zero bytes.
+    for (uint index = 0u; index < MEMPAK_BLOCK_SIZE; index += 4u) {
+        uint32_t word = 0u;
+
+        for (uint j = 0u; j < 4u; j++) {
+            uint8_t value = data != NULL ? data[index + j] : 0u;
+            word = (word << 8) | value;
+        }
+
+        pio_sm_put_blocking(runtime->tx_pio, runtime->tx_sm, word);
+    }
+
+    // Push CRC after data words are queued.
+    // PIO has already started sending, so CRC work no longer delays first bit.
+    uint8_t crc = data != NULL ? mempak_data_crc8(data) : 0xFFu;
+
+    pio_sm_put_blocking(
+        runtime->tx_pio,
+        runtime->tx_sm,
+        ((uint32_t)crc << 24)
+    );
+}
+
 static void service_joybus_port(uint port_index) {
     joybus_port_runtime_t *runtime =
         &joybus_runtime[port_index];
@@ -1343,32 +1391,20 @@ static void service_joybus_port(uint port_index) {
             uint16_t pak_address =
                 ((uint16_t)extra[0] << 8) | (uint16_t)extra[1];
 
-            uint8_t *reply = pak_response_buffer[port_index];
-            memset(reply, 0, PAK_READ_REPLY_BYTES);
-
             bool valid_address = mempak_address_crc_valid(pak_address);
             uint16_t offset = mempak_aligned_offset(pak_address);
+            const uint8_t *read_data = NULL;
 
             if (valid_address &&
                 pak_is_mounted(port_index) &&
                 ((uint32_t)offset + MEMPAK_BLOCK_SIZE <= MEMPAK_SIZE_BYTES)) {
                 __dmb();
-                memcpy(reply, &mempak[port_index][offset], MEMPAK_BLOCK_SIZE);
-                reply[MEMPAK_BLOCK_SIZE] = mempak_data_crc8(reply);
-            } else {
-                reply[MEMPAK_BLOCK_SIZE] = 0xFFu;
-
-                if (!valid_address) {
-                    jb_pak_addr_crc_bad++;
-                }
+                read_data = &mempak[port_index][offset];
+            } else if (!valid_address) {
+                jb_pak_addr_crc_bad++;
             }
 
-            start_joybus_reply_bytes(
-                runtime,
-                reply,
-                PAK_READ_REPLY_BYTES,
-                JOYBUS_REPLY_NONE
-            );
+            start_pak_read_reply_fast(runtime, read_data);
             return;
         }
 
