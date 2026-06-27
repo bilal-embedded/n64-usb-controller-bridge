@@ -16,6 +16,7 @@ visible as future-ready but unavailable.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 import sys
 import time
 from typing import Optional
@@ -53,6 +54,7 @@ from mapping_model import (
 )
 from n64_link import (
     ACC_NONE,
+    MEMPAK_SIZE_BYTES,
     MSG_ERROR,
     N64Link,
     ProtocolError,
@@ -124,7 +126,7 @@ class PortSettingsDialog(QDialog):
             ACC_NONE,
         )
         self.accessory_box.addItem(
-            "Controller Pak (firmware support pending)",
+            "Controller Pak (load save file below)",
             1,
         )
         accessory_index = self.accessory_box.findData(
@@ -138,7 +140,7 @@ class PortSettingsDialog(QDialog):
         layout.addLayout(option_row)
 
         self.pak_group = QGroupBox(
-            "Controller Pak save file (RC2 placeholder)"
+            "Controller Pak save file"
         )
         pak_layout = QVBoxLayout(self.pak_group)
 
@@ -147,7 +149,7 @@ class PortSettingsDialog(QDialog):
 
         self.pak_path_edit = QLineEdit(self.model.pak_file_path)
         self.pak_path_edit.setPlaceholderText(
-            "Select a .mpk file later when Controller Pak firmware is enabled"
+            "Select a 32 KB .mpk / .bin Controller Pak image"
         )
         self.pak_path_edit.textChanged.connect(
             self._pak_path_changed
@@ -166,11 +168,16 @@ class PortSettingsDialog(QDialog):
         )
         pak_row.addWidget(self.pak_clear_button)
 
+        self.pak_load_button = QPushButton("Load to Pico")
+        self.pak_load_button.clicked.connect(
+            self.load_pak_to_pico
+        )
+        pak_row.addWidget(self.pak_load_button)
+
         pak_layout.addLayout(pak_row)
 
         self.pak_status_label = QLabel(
-            "Pak status: not mounted "
-            "(firmware support pending)"
+            "Pak status: not mounted"
         )
         self.pak_status_label.setWordWrap(True)
         pak_layout.addWidget(self.pak_status_label)
@@ -312,11 +319,11 @@ class PortSettingsDialog(QDialog):
 
         if self.model.pak_file_path:
             self.pak_status_label.setText(
-                "Pak status: save file selected; firmware support pending"
+                "Pak status: save file selected; click Load to Pico"
             )
         else:
             self.pak_status_label.setText(
-                "Pak status: not mounted (firmware support pending)"
+                "Pak status: not mounted"
             )
 
     def browse_pak_file(self):
@@ -329,8 +336,90 @@ class PortSettingsDialog(QDialog):
         if path:
             self.model.pak_file_path = path
             self.refresh_pak_controls()
-            self.clear_binding_status(f"Selected Pak file: {path}")
+            self.clear_binding_status(f"Selected Pak file: {path}; click Load to Pico")
             self.main_window.update_port_cards()
+
+    def load_pak_to_pico(self):
+        if not self.main_window.link:
+            QMessageBox.warning(
+                self,
+                "Bridge not connected",
+                "Connect to the Bridge Pico before loading a Controller Pak.",
+            )
+            return
+
+        path = self.model.pak_file_path.strip()
+
+        if not path:
+            self.browse_pak_file()
+            path = self.model.pak_file_path.strip()
+            if not path:
+                return
+
+        pak_path = Path(path)
+
+        if not pak_path.exists():
+            QMessageBox.warning(
+                self,
+                "Pak file not found",
+                f"Could not find:\n{path}",
+            )
+            return
+
+        try:
+            size = pak_path.stat().st_size
+        except OSError as error:
+            QMessageBox.critical(
+                self,
+                "Pak file error",
+                f"Could not read file size:\n{error}",
+            )
+            return
+
+        if size != MEMPAK_SIZE_BYTES:
+            QMessageBox.warning(
+                self,
+                "Invalid Pak size",
+                "Controller Pak image must be exactly "
+                f"{MEMPAK_SIZE_BYTES} bytes.\n\n"
+                f"Selected file size: {size} bytes",
+            )
+            return
+
+        self.pak_load_button.setEnabled(False)
+        self.pak_status_label.setText(
+            "Pak status: uploading 32 KB image to Pico..."
+        )
+        self.clear_binding_status("Uploading Controller Pak to Pico...")
+        QApplication.processEvents()
+
+        try:
+            self.main_window.link.upload_pak_file(
+                self.runtime.port_id,
+                str(pak_path),
+            )
+        except Exception as error:
+            self.pak_status_label.setText("Pak status: upload failed")
+            QMessageBox.critical(
+                self,
+                "Controller Pak upload failed",
+                str(error),
+            )
+            self.clear_binding_status(f"Pak upload failed: {error}")
+            return
+        finally:
+            self.pak_load_button.setEnabled(True)
+
+        self.pak_status_label.setText(
+            "Pak status: mounted/uploaded to Pico RAM"
+        )
+        self.clear_binding_status(
+            f"Loaded Controller Pak to Port {self.runtime.port_id + 1}: {pak_path}"
+        )
+        self.main_window.statusBar().showMessage(
+            f"Controller Pak loaded to Port {self.runtime.port_id + 1}"
+        )
+        self.main_window.update_port_cards()
 
     def clear_pak_file(self):
         self.model.pak_file_path = ""

@@ -690,6 +690,10 @@ class N64Link:
                 image[offset:offset + MEMPAK_CHUNK_SIZE],
             )
 
+            # Gentle pacing for Pico USB CDC parser during full 32KB uploads.
+            if offset % 1024 == 0:
+                time.sleep(0.002)
+
     def upload_pak_file(self, port: int, path: str) -> None:
         with open(path, "rb") as file:
             image = file.read()
