@@ -707,6 +707,39 @@ class N64Link:
         self._check_port_supported(port)
         self.send_packet(MSG_PAK_FLUSH_ACK, port, b"")
 
+    def collect_pak_dirty_chunks(
+        self,
+        port: int,
+        *,
+        timeout: float = 2.0,
+        quiet_time: float = 0.20,
+    ) -> Dict[int, bytes]:
+        self._check_port_supported(port)
+        self.request_pak_dirty_chunks(port)
+
+        chunks: Dict[int, bytes] = {}
+        deadline = time.monotonic() + timeout
+        quiet_deadline: Optional[float] = None
+
+        while time.monotonic() < deadline:
+            for packet in self.drain_events():
+                if packet.msg_type == MSG_PAK_DIRTY_CHUNK:
+                    chunk = parse_pak_dirty_chunk(packet)
+
+                    if chunk.port == port:
+                        chunks[chunk.offset] = chunk.data
+                        quiet_deadline = time.monotonic() + quiet_time
+
+                elif packet.msg_type == MSG_ERROR:
+                    raise parse_error(packet)
+
+            if quiet_deadline is not None and time.monotonic() >= quiet_deadline:
+                break
+
+            time.sleep(0.02)
+
+        return chunks
+
     def send_state(
         self,
         port: int,

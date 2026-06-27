@@ -174,6 +174,12 @@ class PortSettingsDialog(QDialog):
         )
         pak_row.addWidget(self.pak_load_button)
 
+        self.pak_save_button = QPushButton("Save from Pico")
+        self.pak_save_button.clicked.connect(
+            self.save_pak_from_pico
+        )
+        pak_row.addWidget(self.pak_save_button)
+
         pak_layout.addLayout(pak_row)
 
         self.pak_status_label = QLabel(
@@ -418,6 +424,123 @@ class PortSettingsDialog(QDialog):
         )
         self.main_window.statusBar().showMessage(
             f"Controller Pak loaded to Port {self.runtime.port_id + 1}"
+        )
+        self.main_window.update_port_cards()
+
+    def save_pak_from_pico(self):
+        if not self.main_window.link:
+            QMessageBox.warning(
+                self,
+                "Bridge not connected",
+                "Connect to the Bridge Pico before saving Controller Pak data.",
+            )
+            return
+
+        path = self.model.pak_file_path.strip()
+
+        if not path:
+            QMessageBox.warning(
+                self,
+                "No Pak file selected",
+                "Select or load a 32 KB Controller Pak file before saving.",
+            )
+            return
+
+        pak_path = Path(path)
+
+        if not pak_path.exists():
+            QMessageBox.warning(
+                self,
+                "Pak file not found",
+                f"Could not find:\n{path}",
+            )
+            return
+
+        try:
+            image = bytearray(pak_path.read_bytes())
+        except OSError as error:
+            QMessageBox.critical(
+                self,
+                "Pak file error",
+                f"Could not read Pak file:\n{error}",
+            )
+            return
+
+        if len(image) != MEMPAK_SIZE_BYTES:
+            QMessageBox.warning(
+                self,
+                "Invalid Pak size",
+                "Controller Pak image must be exactly "
+                f"{MEMPAK_SIZE_BYTES} bytes.\n\n"
+                f"Selected file size: {len(image)} bytes",
+            )
+            return
+
+        self.pak_save_button.setEnabled(False)
+        self.pak_status_label.setText(
+            "Pak status: requesting dirty chunks from Pico..."
+        )
+        self.clear_binding_status("Saving dirty Controller Pak chunks from Pico...")
+        QApplication.processEvents()
+
+        try:
+            chunks = self.main_window.link.collect_pak_dirty_chunks(
+                self.runtime.port_id,
+                timeout=2.0,
+            )
+        except Exception as error:
+            self.pak_status_label.setText("Pak status: save failed")
+            QMessageBox.critical(
+                self,
+                "Controller Pak save failed",
+                str(error),
+            )
+            self.clear_binding_status(f"Pak save failed: {error}")
+            return
+        finally:
+            self.pak_save_button.setEnabled(True)
+
+        if not chunks:
+            self.pak_status_label.setText(
+                "Pak status: no dirty chunks to save"
+            )
+            self.clear_binding_status(
+                "No Controller Pak changes reported by Pico"
+            )
+            return
+
+        try:
+            for offset, data in chunks.items():
+                end = offset + len(data)
+                if offset < 0 or end > MEMPAK_SIZE_BYTES:
+                    raise ValueError(
+                        f"Invalid dirty chunk range: {offset}..{end}"
+                    )
+                image[offset:end] = data
+
+            pak_path.write_bytes(image)
+
+            self.main_window.link.send_pak_flush_ack(
+                self.runtime.port_id
+            )
+        except Exception as error:
+            self.pak_status_label.setText("Pak status: save failed")
+            QMessageBox.critical(
+                self,
+                "Controller Pak save failed",
+                str(error),
+            )
+            self.clear_binding_status(f"Pak save failed: {error}")
+            return
+
+        self.pak_status_label.setText(
+            f"Pak status: saved {len(chunks)} dirty chunk(s) to file"
+        )
+        self.clear_binding_status(
+            f"Saved {len(chunks)} Controller Pak dirty chunk(s): {pak_path}"
+        )
+        self.main_window.statusBar().showMessage(
+            f"Controller Pak saved from Port {self.runtime.port_id + 1}"
         )
         self.main_window.update_port_cards()
 
