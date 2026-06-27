@@ -52,6 +52,15 @@ STICK_LIMIT = 80
 
 CAP_BASIC_CONTROLLER = 1 << 0
 CAP_HOST_WATCHDOG = 1 << 1
+CAP_CONTROLLER_PAK = 1 << 2
+
+PORT_STATUS_CONNECTED = 1 << 0
+PORT_STATUS_PAK_MOUNTED = 1 << 1
+PORT_STATUS_PAK_DIRTY = 1 << 2
+PORT_STATUS_RUMBLE_ACTIVE = 1 << 3
+
+MEMPAK_SIZE_BYTES = 32768
+MEMPAK_CHUNK_SIZE = 32
 
 ERROR_NAMES = {
     1: "unsupported protocol version",
@@ -112,6 +121,13 @@ class HelloInfo:
     console_id: int
     port_count: int
     capabilities: int
+
+
+@dataclass(frozen=True)
+class PakDirtyChunk:
+    port: int
+    offset: int
+    data: bytes
 
 
 def crc16_ccitt(data: bytes, crc: int = 0xFFFF) -> int:
@@ -308,6 +324,65 @@ def parse_error(packet: Packet) -> ProtocolError:
         raise FrameError("ERROR payload must be 4 bytes")
     code, offending, detail, _reserved = packet.payload
     return ProtocolError(code, offending, detail, packet.seq)
+
+
+def validate_pak_image(image: bytes) -> bytes:
+    image = bytes(image)
+    if len(image) != MEMPAK_SIZE_BYTES:
+        raise ValueError(
+            f"Controller Pak image must be exactly {MEMPAK_SIZE_BYTES} bytes "
+            f"(got {len(image)})"
+        )
+    return image
+
+
+def build_pak_chunk_payload(offset: int, chunk: bytes) -> bytes:
+    chunk = bytes(chunk)
+
+    if len(chunk) != MEMPAK_CHUNK_SIZE:
+        raise ValueError(
+            f"Controller Pak chunk must be {MEMPAK_CHUNK_SIZE} bytes "
+            f"(got {len(chunk)})"
+        )
+
+    if offset < 0 or offset >= MEMPAK_SIZE_BYTES:
+        raise ValueError(f"invalid Controller Pak offset {offset}")
+
+    if offset % MEMPAK_CHUNK_SIZE != 0:
+        raise ValueError(f"Controller Pak offset must be 32-byte aligned: {offset}")
+
+    if offset + len(chunk) > MEMPAK_SIZE_BYTES:
+        raise ValueError("Controller Pak chunk exceeds 32 KB image")
+
+    return struct.pack("<HB", offset, len(chunk)) + chunk
+
+
+def parse_pak_dirty_chunk(packet: Packet) -> PakDirtyChunk:
+    if packet.msg_type != MSG_PAK_DIRTY_CHUNK:
+        raise FrameError("not a PAK_DIRTY_CHUNK packet")
+
+    if len(packet.payload) < 3:
+        raise FrameError("PAK_DIRTY_CHUNK payload too short")
+
+    offset, length = struct.unpack("<HB", packet.payload[:3])
+
+    if len(packet.payload) != 3 + length:
+        raise FrameError("PAK_DIRTY_CHUNK length does not match payload")
+
+    if length != MEMPAK_CHUNK_SIZE:
+        raise FrameError("PAK_DIRTY_CHUNK length must be 32 bytes")
+
+    if offset % MEMPAK_CHUNK_SIZE != 0:
+        raise FrameError("PAK_DIRTY_CHUNK offset must be 32-byte aligned")
+
+    if offset + length > MEMPAK_SIZE_BYTES:
+        raise FrameError("PAK_DIRTY_CHUNK exceeds 32 KB image")
+
+    return PakDirtyChunk(
+        port=packet.port,
+        offset=offset,
+        data=packet.payload[3:],
+    )
 
 
 @dataclass
@@ -566,6 +641,13 @@ class N64Link:
                     self.healthy = False
                     self.reader_error = str(exc)
 
+    def _check_port_supported(self, port: int) -> None:
+        if self.hello_info and not 0 <= port < self.hello_info.port_count:
+            raise ValueError(
+                f"port {port + 1} is not supported by firmware "
+                f"(port_count={self.hello_info.port_count})"
+            )
+
     def send_input_state(
         self,
         port: int,
@@ -576,11 +658,7 @@ class N64Link:
         stick_y: int,
         accessory_mode: int = ACC_NONE,
     ) -> None:
-        if self.hello_info and not 0 <= port < self.hello_info.port_count:
-            raise ValueError(
-                f"port {port + 1} is not supported by firmware "
-                f"(port_count={self.hello_info.port_count})"
-            )
+        self._check_port_supported(port)
 
         payload = build_input_state(
             connected,
@@ -591,6 +669,39 @@ class N64Link:
             accessory_mode,
         )
         self.send_packet(MSG_INPUT_STATE, port, payload)
+
+    def mount_controller_pak(self, port: int) -> None:
+        self._check_port_supported(port)
+        self.send_packet(MSG_PAK_MOUNT, port, b"")
+
+    def upload_pak_chunk(self, port: int, offset: int, chunk: bytes) -> None:
+        self._check_port_supported(port)
+        payload = build_pak_chunk_payload(offset, chunk)
+        self.send_packet(MSG_PAK_UPLOAD_CHUNK, port, payload)
+
+    def upload_pak_image(self, port: int, image: bytes) -> None:
+        image = validate_pak_image(image)
+        self.mount_controller_pak(port)
+
+        for offset in range(0, MEMPAK_SIZE_BYTES, MEMPAK_CHUNK_SIZE):
+            self.upload_pak_chunk(
+                port,
+                offset,
+                image[offset:offset + MEMPAK_CHUNK_SIZE],
+            )
+
+    def upload_pak_file(self, port: int, path: str) -> None:
+        with open(path, "rb") as file:
+            image = file.read()
+        self.upload_pak_image(port, image)
+
+    def request_pak_dirty_chunks(self, port: int) -> None:
+        self._check_port_supported(port)
+        self.send_packet(MSG_PAK_DIRTY_REQUEST, port, b"")
+
+    def send_pak_flush_ack(self, port: int) -> None:
+        self._check_port_supported(port)
+        self.send_packet(MSG_PAK_FLUSH_ACK, port, b"")
 
     def send_state(
         self,

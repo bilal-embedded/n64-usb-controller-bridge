@@ -12,8 +12,16 @@ from n64_link import (
     MSG_HELLO,
     MSG_HELLO_RESP,
     MSG_INPUT_STATE,
+    MSG_PAK_DIRTY_CHUNK,
+    MSG_PAK_MOUNT,
+    MSG_PAK_UPLOAD_CHUNK,
+    MEMPAK_CHUNK_SIZE,
+    MEMPAK_SIZE_BYTES,
     N64Link,
     Packet,
+    build_pak_chunk_payload,
+    parse_pak_dirty_chunk,
+    validate_pak_image,
     ProtocolError,
     build_frame,
     build_input_state,
@@ -330,5 +338,77 @@ def test_link_rejects_unavailable_port_after_handshake(monkeypatch):
     try:
         with pytest.raises(ValueError):
             link.send_state(1, 0, 0, 0, 0)
+    finally:
+        link.close()
+
+
+def test_pak_image_validation_accepts_32kb():
+    image = bytes([0xA5]) * MEMPAK_SIZE_BYTES
+    assert validate_pak_image(image) == image
+
+
+def test_pak_image_validation_rejects_wrong_size():
+    with pytest.raises(ValueError):
+        validate_pak_image(b"\x00" * (MEMPAK_SIZE_BYTES - 1))
+
+
+def test_pak_chunk_payload_layout():
+    payload = build_pak_chunk_payload(0x0040, bytes(range(MEMPAK_CHUNK_SIZE)))
+    assert payload[:3] == b"\x40\x00\x20"
+    assert payload[3:] == bytes(range(MEMPAK_CHUNK_SIZE))
+
+
+def test_parse_pak_dirty_chunk():
+    data = bytes(range(MEMPAK_CHUNK_SIZE))
+    packet = Packet(
+        msg_type=MSG_PAK_DIRTY_CHUNK,
+        flags=0,
+        console_id=CONSOLE_N64,
+        port=2,
+        seq=99,
+        payload=b"\x20\x00\x20" + data,
+    )
+
+    chunk = parse_pak_dirty_chunk(packet)
+    assert chunk.port == 2
+    assert chunk.offset == 0x0020
+    assert chunk.data == data
+
+
+def test_upload_pak_image_sends_mount_then_1024_chunks(monkeypatch):
+    monkeypatch.setattr(
+        n64_link.serial,
+        "Serial",
+        SimpleFakeSerial,
+    )
+
+    link = N64Link(
+        "COM_TEST",
+        perform_handshake=False,
+        start_heartbeat=False,
+    )
+    try:
+        image = bytes((index & 0xFF) for index in range(MEMPAK_SIZE_BYTES))
+        link.upload_pak_image(0, image)
+
+        writes = SimpleFakeSerial.instances[0].writes
+        assert len(writes) == 1 + (MEMPAK_SIZE_BYTES // MEMPAK_CHUNK_SIZE)
+
+        mount_packet = decode_wire_frame(writes[0])
+        assert mount_packet.msg_type == MSG_PAK_MOUNT
+        assert mount_packet.port == 0
+        assert mount_packet.payload == b""
+
+        first_chunk = decode_wire_frame(writes[1])
+        assert first_chunk.msg_type == MSG_PAK_UPLOAD_CHUNK
+        assert first_chunk.port == 0
+        assert first_chunk.payload[:3] == b"\x00\x00\x20"
+        assert first_chunk.payload[3:] == image[:MEMPAK_CHUNK_SIZE]
+
+        last_chunk = decode_wire_frame(writes[-1])
+        assert last_chunk.msg_type == MSG_PAK_UPLOAD_CHUNK
+        assert last_chunk.port == 0
+        assert last_chunk.payload[:3] == b"\xE0\x7F\x20"
+        assert last_chunk.payload[3:] == image[-MEMPAK_CHUNK_SIZE:]
     finally:
         link.close()
