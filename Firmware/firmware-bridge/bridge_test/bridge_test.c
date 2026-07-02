@@ -218,6 +218,11 @@ static uint8_t pak_response_buffer[IMPLEMENTED_PORT_COUNT][PAK_READ_REPLY_BYTES]
 // Word-sized state is used so Core 0/Core 1 can later exchange Pak status
 // using aligned 32-bit reads/writes.
 static volatile uint32_t pak_mounted_word[IMPLEMENTED_PORT_COUNT];
+// Incremented each time a Controller Pak is newly mounted. Core 1 compares
+// this against pak_seen_generation to report status 0x03 once without
+// clearing a cross-core flag.
+static volatile uint32_t pak_mount_generation[IMPLEMENTED_PORT_COUNT];
+static volatile uint32_t pak_seen_generation[IMPLEMENTED_PORT_COUNT];
 static volatile uint32_t pak_dirty_count[IMPLEMENTED_PORT_COUNT];
 
 typedef struct {
@@ -297,6 +302,7 @@ static void clear_pak_port_state(uint port) {
 
     __dmb();
     pak_mounted_word[port] = 0u;
+    pak_seen_generation[port] = pak_mount_generation[port];
     pak_dirty_count[port] = 0u;
 }
 
@@ -315,6 +321,7 @@ static void mount_controller_pak(uint port) {
     // the full 32 KB .mpk image using PAK_UPLOAD_CHUNK messages.
     clear_pak_port_state(port);
 
+    pak_mount_generation[port]++;
     __dmb();
     pak_mounted_word[port] = 1u;
 }
@@ -445,7 +452,10 @@ static void service_pending_pak_writes(void) {
         if ((uint32_t)offset + MEMPAK_BLOCK_SIZE <= MEMPAK_SIZE_BYTES) {
             if (!pak_is_mounted(port)) {
                 // Do not clear the entire Pak image from the Joybus timing path.
-                // Mount here on Core 0 only.
+                // Mount here on Core 0 only and mark a newly changed Pak so
+                // the next Info/Reset handshake reports status 0x03 once.
+                pak_mount_generation[port]++;
+                __dmb();
                 pak_mounted_word[port] = 1u;
             }
 
@@ -1600,12 +1610,31 @@ static void service_joybus_port(uint port_index) {
         uint8_t identity_status =
             (uint8_t)((meta >> 16) & 0xFFu);
 
-        if (identity_status == N64_STATUS_PAK_INSERTED &&
-            !pak_is_mounted(port_index)) {
-            identity_word =
-                ((uint32_t)N64_ID0 << 24) |
-                ((uint32_t)N64_ID1 << 16) |
-                ((uint32_t)N64_STATUS_NO_PAK << 8);
+        if (identity_status == N64_STATUS_PAK_INSERTED) {
+            __dmb();
+            uint32_t mount_generation = pak_mount_generation[port_index];
+            bool mounted = pak_is_mounted(port_index);
+            bool newly_changed =
+                mounted &&
+                pak_seen_generation[port_index] != mount_generation;
+
+            if (!mounted) {
+                identity_word =
+                    ((uint32_t)N64_ID0 << 24) |
+                    ((uint32_t)N64_ID1 << 16) |
+                    ((uint32_t)N64_STATUS_NO_PAK << 8);
+            } else if (newly_changed) {
+                identity_word =
+                    ((uint32_t)N64_ID0 << 24) |
+                    ((uint32_t)N64_ID1 << 16) |
+                    ((uint32_t)N64_STATUS_PAK_CHANGED << 8);
+
+                // Mark this mount generation as seen before starting the TX
+                // reply. A later remount increments pak_mount_generation, so a
+                // new 0x03 cannot be lost by clearing a shared boolean flag.
+                pak_seen_generation[port_index] = mount_generation;
+                __dmb();
+            }
         }
 
         start_joybus_reply(
