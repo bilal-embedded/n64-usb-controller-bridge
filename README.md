@@ -23,6 +23,9 @@ rc2-pak-save-gui-dev
 **Latest key commits on this branch:**
 
 ```text
+b37fb61 docs: add N64 reference assets and updated spec
+80c2bf6 fix(firmware): report controller pak changed on first identity
+fa5df3b docs: update README for RC2 Pak release
 7022ce3 feat(pak): report controller pak accessory mode
 2ab1a91 feat(gui): save controller pak dirty chunks from pico
 ac9c716 test(bench): verify controller pak dirty save flow
@@ -41,8 +44,13 @@ d66aac5 feat(firmware): support controller pak dirty sync
 **Current validation boundary:**
 
 - Four-port basic controller operation has been validated on real N64 by the client.
-- Controller Pak load/save/read/write/dirty-sync has been validated on the bench using the fake-console Pico and GUI/desktop transport tests.
-- Real N64 in-game Controller Pak save validation is still recommended before calling Controller Pak fully real-console verified.
+- Controller Pak / Memory Pak load, read, write, dirty tracking, and save-back are bench-validated using the fake-console Pico, GUI/desktop transport tests, and DSView captures.
+- Latest Controller Pak identity sequence is bench-validated:
+  - `05 00 02` before Load to Pico = controller present, no Pak.
+  - `05 00 03` first identify after Load to Pico = newly inserted / changed Controller Pak.
+  - `05 00 01` later identify = Controller Pak present normally.
+- Non-zero Controller Pak readback has been bench-validated using an A0..BF test pattern with CRC `A5`.
+- Real N64 in-game Controller Pak save validation is still required before calling Controller Pak fully real-console verified.
 
 ---
 
@@ -90,6 +98,7 @@ The Pico does not perform input mapping. It only stores the latest state for eac
 - Controller Pak file browse/load/save workflow
 - Automatic Controller Pak accessory mode after successful Load to Pico
 - Soft reconnect after Controller Pak mode changes so the console/game can re-identify the Pak
+- Save from Pico flow for writing updated dirty chunks back to the selected `.mpk` file
 
 ### Bridge Pico firmware
 
@@ -103,7 +112,8 @@ The Pico does not perform input mapping. It only stores the latest state for eac
 - Controller Pak write command support
 - Dirty chunk tracking
 - Dirty chunk save-back to desktop
-- Controller Pak inserted identity status (`05 00 01`) when a Pak image is mounted and accessory mode is active
+- Controller Pak changed/newly-inserted identity status (`05 00 03`) once after a Pak image is mounted
+- Controller Pak normal inserted identity status (`05 00 01`) after the changed status has been consumed
 
 ### Bench tools
 
@@ -111,6 +121,9 @@ The Pico does not perform input mapping. It only stores the latest state for eac
 - Controller Pak upload/readback validation
 - Controller Pak dirty-save validation
 - Controller Pak identity-mode validation
+- Manual miniterm validation with AUTO OFF for clean identify/read tests
+- Non-zero A0..BF Controller Pak readback validation
+- DSView capture validation for Controller Pak read waveform/timing
 
 ---
 
@@ -118,13 +131,21 @@ The Pico does not perform input mapping. It only stores the latest state for eac
 
 | Console command | Meaning | Current response |
 |---|---|---|
-| `0x00` | Identify/status | `05 00 02` for no Pak, `05 00 01` for Controller Pak inserted |
+| `0x00` | Identify/status | `05 00 02` for no Pak, `05 00 03` once after a newly mounted Pak, then `05 00 01` for Pak present normally |
 | `0xFF` | Reset/identify | Same identity/status behavior |
 | `0x01` | Poll controller | Latest 4-byte controller state |
 | `0x02` | Controller Pak read | 32 data bytes + CRC |
 | `0x03` | Controller Pak write | CRC ACK + dirty tracking |
 
 Controller Pak read/write is supported for the virtual `.mpk` memory image loaded from the desktop GUI.
+
+The latest Pak identity behavior follows the practical Joybus sequence needed by N64 games that re-detect the accessory after Load to Pico:
+
+```text
+Before Load to Pico:              05 00 02
+First identify after Load to Pico: 05 00 03
+Next identify after that:          05 00 01
+```
 
 ---
 
@@ -162,6 +183,10 @@ Pico RAM -> PC .mpk file
 
 The N64 game writes to the virtual Controller Pak automatically when the player saves inside the game. However, the updated data is first stored in Pico RAM. To make the updated save permanent on the PC, the user must click **Save from Pico** before closing the app, unplugging the Pico, or resetting the Pico.
 
+### First-use format / repair behavior
+
+A fresh blank virtual Controller Pak may appear to the game as corrupt, unreadable, or not formatted. This is normal for a new memory-card image. If the game asks to repair, restore, or format the Controller Pak, allow the game to do it. After the game formats or writes to the Pak, click **Save from Pico** so the formatted state is saved back into the `.mpk` file.
+
 ### Important save warning
 
 If the game saved data but the user closes the GUI, unplugs the Pico, or resets the Pico before clicking **Save from Pico**, the latest in-game save may be lost.
@@ -173,6 +198,7 @@ A `.mpk` file behaves like a real Controller Pak. If a game overwrites a save sl
 Recommended practice:
 
 - Use one `.mpk` file per N64 port.
+- Do not use the same `.mpk` file on multiple ports at the same time.
 - For important saves, keep backups.
 - For safest organization, use separate `.mpk` files per game/profile.
 
@@ -201,18 +227,34 @@ Port3_TestSave.mpk
 
 ### Controller Pak use
 
-1. Use one `.mpk` file per N64 port.
-2. Open the required port's Settings window.
-3. Browse/select the matching Controller Pak file:
+1. Flash the latest `bridge_test.uf2` to the Bridge Pico.
+2. After flashing, close and reopen the GUI so it reconnects cleanly to the Pico.
+3. Select the Bridge COM port and click **Connect**.
+4. Enable the required N64 port.
+5. Use one `.mpk` file per N64 port.
+6. Open the required port's Settings window.
+7. Browse/select the matching Controller Pak file:
    - Port 1: `Port1_ControllerPak.mpk`
    - Port 2: `Port2_ControllerPak.mpk`
    - Port 3: `Port3_ControllerPak.mpk`
    - Port 4: `Port4_ControllerPak.mpk`
-4. Click **Load to Pico**.
-5. The app automatically switches that port to Controller Pak mode and briefly reconnects the port so the console/game can detect the Pak.
-6. If the game was already running and does not detect the Pak, reset/restart the game after **Load to Pico**.
-7. Save normally inside the game.
-8. Before closing the app, unplugging the Pico, or resetting the Pico, click **Save from Pico** so the updated save data is written back to the `.mpk` file.
+8. Click **Load to Pico**.
+9. The app automatically switches that port to Controller Pak mode and briefly reconnects the port so the console/game can detect the Pak.
+10. If the game was already running before **Load to Pico**, reset/restart the game after loading the Pak so the game can detect the newly inserted Controller Pak properly.
+11. On first use, the game may say the Controller Pak is corrupt, unreadable, or needs to be restored/formatted. This is normal for a fresh virtual Controller Pak file. Allow the game to repair/format/restore the Pak.
+12. Save normally inside the game.
+13. Before closing the app, unplugging the Pico, or resetting the Pico, click **Save from Pico** so the updated save data is written back to the `.mpk` file.
+14. On the next session, use the same `.mpk` file again.
+
+### If the game still reports unable to read
+
+If an N64 game still reports that the Controller Pak cannot be read after allowing repair/format, collect:
+
+- Exact point where the error appears: before repair/format, during repair/format, or after repair/format.
+- Photo/screenshot of the exact in-game error text.
+- Photo/screenshot of the in-game Controller Pak manager screen.
+- GUI screenshot after **Load to Pico** showing connection state, enabled port, selected `.mpk`, and Pak/mounted status.
+- Result from another Controller Pak-supported game, if available, to separate a Mario Kart-specific issue from a general Pak read issue.
 
 ---
 
@@ -555,11 +597,28 @@ py -3.13 tools\bench_pak_dirty_save.py --bridge COM29 --fake COM30 --port 0
 py -3.13 tools\bench_pak_identity_mode.py --bridge COM29 --fake COM30 --port 0
 ```
 
-Expected Pak identity result:
+Expected Pak identity sequence after Load to Pico:
 
 ```text
-PASS: identity reports Controller Pak inserted: 05 00 01
+Before Load to Pico:              05 00 02
+First identify after Load to Pico: 05 00 03
+Next identify after that:          05 00 01
 ```
+
+Manual non-zero Pak readback test file:
+
+```bat
+python -c "from pathlib import Path; d=bytearray(32768); d[:32]=bytes(range(0xA0,0xC0)); p=Path('ControllerPakSaves')/'Port1_A0BF_Test.mpk'; p.parent.mkdir(exist_ok=True); p.write_bytes(d); print(p.resolve())"
+```
+
+Expected manual Pak read result through fake-console/miniterm after loading `Port1_A0BF_Test.mpk`:
+
+```text
+PAK READ DATA: A0 A1 A2 A3 A4 A5 A6 A7 A8 A9 AA AB AC AD AE AF B0 B1 B2 B3 B4 B5 B6 B7 B8 B9 BA BB BC BD BE BF
+PAK READ CRC: A5
+```
+
+The A0..BF test file is for internal bench validation only. Do not include it in the normal client release package unless specifically requested for debugging.
 
 ---
 
@@ -595,14 +654,19 @@ The following have been validated:
 - Controller Pak write ACK
 - Controller Pak dirty chunk collection
 - Controller Pak save-back from Pico to `.mpk`
-- Controller Pak inserted identity `05 00 01` after Load to Pico and soft reconnect
+- Controller Pak changed/newly-inserted identity `05 00 03` after Load to Pico
+- Controller Pak normal inserted identity `05 00 01` after the changed status is consumed
+- Non-zero Controller Pak readback using `A0 A1 ... BF`
+- Correct Controller Pak read CRC `A5` for the A0..BF test pattern
+- DSView waveform/timing capture for the Pak read transaction (`0x02 00 00` -> 32 data bytes + CRC)
 - Automated desktop test suite: **76 passed**
 
 ---
 
 ## Current Known Limitations
 
-- Real N64 in-game Controller Pak save validation is still recommended.
+- Real N64 in-game Controller Pak save validation is still required before calling Pak support fully real-console verified.
+- Fresh blank `.mpk` files may need in-game repair/format on first use.
 - Rumble Pak runtime support is not implemented.
 - Transfer Pak runtime support is not implemented.
 - Full four-port simultaneous bench validation may require additional hardware setup.
@@ -618,10 +682,20 @@ The following have been validated:
    - `N64_USB_Controller_Bridge.exe`
    - `Firmware/bridge_test.uf2`
    - four blank Controller Pak `.mpk` files
-   - `README.txt`
+   - `README.md` or `README.txt`
    - `SHA256.txt`
 
-2. Perform real N64 in-game Controller Pak validation:
+2. Send client test instructions:
+   - Flash latest `bridge_test.uf2`.
+   - Close and reopen the GUI after flashing.
+   - Select Bridge COM, connect, enable the required port.
+   - Select the matching `.mpk` file and click **Load to Pico**.
+   - Restart/reset the game after loading if the game was already running.
+   - Allow first-use repair/format if the game asks.
+   - Save in-game.
+   - Click **Save from Pico** before closing, unplugging, or resetting.
+
+3. Perform real N64 in-game Controller Pak validation:
    - Load `.mpk` to Pico.
    - Start/reset a Controller Pak-supported game.
    - Let the game format the Pak if required.
@@ -630,7 +704,7 @@ The following have been validated:
    - Reconnect/reload the same `.mpk`.
    - Confirm saved progress continues.
 
-3. Continue future accessory work:
+4. Continue future accessory work:
    - Rumble Pak
    - Transfer Pak
 
