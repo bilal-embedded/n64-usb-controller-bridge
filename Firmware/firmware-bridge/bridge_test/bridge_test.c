@@ -287,6 +287,7 @@ static bool pak_is_mounted(uint port) {
     return pak_port_valid(port) && pak_mounted_word[port] != 0u;
 }
 
+
 static bool pak_has_dirty_chunks(uint port) {
     return pak_port_valid(port) && pak_dirty_count[port] != 0u;
 }
@@ -1548,6 +1549,12 @@ static void service_joybus_port(uint port_index) {
                 jb_pak_addr_crc_bad++;
             }
 
+            // The streaming RX PIO pushes the final address byte before the
+            // console stop bit has fully elapsed. Wait the stop-bit guard
+            // before replying so a real PIF never sees the first accessory
+            // reply bit during the console stop window.
+            busy_wait_us(4);
+
             start_pak_read_reply_fast(runtime, read_data);
             return;
         }
@@ -1557,26 +1564,40 @@ static void service_joybus_port(uint port_index) {
         uint16_t pak_address =
             ((uint16_t)extra[0] << 8) | (uint16_t)extra[1];
 
-        uint8_t write_crc = mempak_data_crc8(&extra[2]);
+        bool valid_address = mempak_address_crc_valid(pak_address);
+        uint16_t offset = mempak_aligned_offset(pak_address);
+        bool write_in_range =
+            ((uint32_t)offset + MEMPAK_BLOCK_SIZE <= MEMPAK_SIZE_BYTES);
+        bool write_allowed =
+            valid_address && pak_is_mounted(port_index) && write_in_range;
 
-        // Real Controller Pak write replies must begin within about 62.5 us
-        // after the console stop bit. Add a short delay so the fake-console
-        // CPU-bitbang path has time to hand the pin back to the PIO reply
-        // receiver, while still staying inside the real accessory reply window.
-        busy_wait_us(35);
+        uint8_t write_crc = mempak_data_crc8(&extra[2]);
+        uint8_t ack_crc = write_allowed
+            ? write_crc
+            : (uint8_t)(write_crc ^ 0xFFu);
+
+        if (!valid_address) {
+            jb_pak_addr_crc_bad++;
+        }
+
+        // Same final stop-bit guard as Pak reads. This replaces the old 35 us
+        // write delay with a real-console-safe, faster reply start.
+        busy_wait_us(4);
 
         start_joybus_reply(
             runtime,
             8u,
-            ((uint32_t)write_crc << 24),
+            ((uint32_t)ack_crc << 24),
             JOYBUS_REPLY_NONE
         );
 
-        queue_pak_write_from_joybus(
-            port_index,
-            pak_address,
-            &extra[2]
-        );
+        if (write_allowed) {
+            queue_pak_write_from_joybus(
+                port_index,
+                pak_address,
+                &extra[2]
+            );
+        }
         return;
     }
 

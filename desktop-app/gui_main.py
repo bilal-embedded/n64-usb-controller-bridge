@@ -472,25 +472,18 @@ class PortSettingsDialog(QDialog):
             self.accessory_box.setCurrentIndex(accessory_index)
             self.accessory_box.blockSignals(False)
 
-        redetecting = self.main_window.request_port_redetect(
-            self.runtime.port_id,
-            f"Controller Pak loaded on Port {self.runtime.port_id + 1}; briefly reconnecting port for console re-detect",
+        # Keep the controller port continuously connected after mounting a
+        # Controller Pak. A real Controller Pak insertion does not make the
+        # whole controller disappear; only the accessory-present status changes.
+        # The normal GUI tick will keep sending INPUT_STATE with connected=1
+        # and accessory_mode=Controller Pak, while the firmware reports the
+        # 05 00 03 -> 05 00 01 identity transition.
+        self.pak_status_label.setText(
+            "Pak status: mounted/uploaded to Pico RAM. Port remains connected; reset/power-cycle the N64 game so it can identify the Controller Pak."
         )
-
-        if redetecting:
-            self.pak_status_label.setText(
-                "Pak status: mounted/uploaded to Pico RAM. Port is briefly reconnecting so the console can re-identify the Pak."
-            )
-            self.clear_binding_status(
-                f"Loaded Controller Pak to Port {self.runtime.port_id + 1}: {pak_path}. Wait for the port to re-enable."
-            )
-        else:
-            self.pak_status_label.setText(
-                "Pak status: mounted/uploaded to Pico RAM. Enable the port before starting/resetting the N64 game."
-            )
-            self.clear_binding_status(
-                f"Loaded Controller Pak to Port {self.runtime.port_id + 1}: {pak_path}. Start/reset the N64 game after enabling."
-            )
+        self.clear_binding_status(
+            f"Loaded Controller Pak to Port {self.runtime.port_id + 1}: {pak_path}. Port stayed enabled; reset/power-cycle the N64 game before testing saves."
+        )
 
         self.main_window.statusBar().showMessage(
             f"Controller Pak loaded to Port {self.runtime.port_id + 1}"

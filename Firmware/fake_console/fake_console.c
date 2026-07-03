@@ -90,6 +90,8 @@ static void print_help(void) {
     printf("  x  send one reset command (0xFF)\n");
     printf("  p  send one poll command (0x01)\n");
     printf("  r  send one Pak read command: 0x02 + address\n");
+    printf("  m  run multi-address Controller Pak read test\n");
+    printf("  z  run multi-address Controller Pak write/readback test\n");
     printf("  w  send one Pak write command: 0x03 + address + 32 bytes\n");
     printf("  s  print status\n");
     printf("  h  print help\n\n");
@@ -488,6 +490,251 @@ static void pak_read_test_once(void) {
     printf("PAK READ command sent; AUTO poll delayed 100 ms\n");
 }
 
+static uint8_t fake_console_address_crc(uint16_t address) {
+    static const uint8_t checksum_table[11] = {
+        0x01u, // bit 15
+        0x1Au, // bit 14
+        0x0Du, // bit 13
+        0x1Cu, // bit 12
+        0x0Eu, // bit 11
+        0x07u, // bit 10
+        0x19u, // bit 9
+        0x16u, // bit 8
+        0x0Bu, // bit 7
+        0x1Fu, // bit 6
+        0x15u, // bit 5
+    };
+
+    uint8_t checksum = 0u;
+
+    for (uint i = 0u; i < 11u; i++) {
+        uint bit = 15u - i;
+
+        if ((address & (1u << bit)) != 0u) {
+            checksum ^= checksum_table[i];
+        }
+    }
+
+    return checksum & 0x1Fu;
+}
+
+static void pak_read_addr_test(uint16_t block_addr) {
+    uint16_t aligned = (uint16_t)(block_addr & 0xFFE0u);
+    uint16_t tx_addr =
+        (uint16_t)(aligned | fake_console_address_crc(aligned));
+
+    uint8_t cmd[3] = {
+        CMD_PAK_READ,
+        (uint8_t)(tx_addr >> 8),
+        (uint8_t)(tx_addr & 0xFFu),
+    };
+
+    uint8_t reply[33] = {0};
+    uint8_t expected_crc = 0u;
+    uint32_t raw_crc_word = 0u;
+
+    uint8_t expected_byte = (uint8_t)((aligned / 32u) & 0xFFu);
+
+    printf(
+        "PAK READ ADDR %04X TX: 02 %02X %02X | expected byte %02X\n",
+        aligned,
+        cmd[1],
+        cmd[2],
+        expected_byte
+    );
+
+    bool ok = joybus_transaction_pak_read(
+        cmd,
+        sizeof(cmd),
+        reply,
+        &expected_crc,
+        &raw_crc_word
+    );
+
+    delay_auto_after_pak_command();
+
+    if (!ok) {
+        printf("  FAIL: timeout\n");
+        return;
+    }
+
+    printf("  DATA:");
+    for (uint i = 0u; i < 32u; i++) {
+        printf(" %02X", reply[i]);
+    }
+    printf("\n");
+
+    printf(
+        "  CRC: %02X expected %02X raw=%08lX\n",
+        reply[32],
+        expected_crc,
+        (unsigned long)raw_crc_word
+    );
+
+    bool data_ok = true;
+    for (uint i = 0u; i < 32u; i++) {
+        if (reply[i] != expected_byte) {
+            data_ok = false;
+            break;
+        }
+    }
+
+    bool crc_ok = reply[32] == expected_crc;
+
+    if (data_ok && crc_ok) {
+        printf("  PASS\n");
+    } else {
+        printf(
+            "  FAIL: data_ok=%u crc_ok=%u\n",
+            data_ok ? 1u : 0u,
+            crc_ok ? 1u : 0u
+        );
+    }
+}
+
+static void pak_multi_address_read_test(void) {
+    printf("\n===== MULTI-ADDRESS CONTROLLER PAK READ TEST =====\n");
+    printf("Use Port1_BlockPattern.mpk loaded to Pico first.\n\n");
+
+    pak_read_addr_test(0x0000u);  // block 0    -> 00
+    pak_read_addr_test(0x0020u);  // block 1    -> 01
+    pak_read_addr_test(0x0100u);  // block 8    -> 08
+    pak_read_addr_test(0x0200u);  // block 16   -> 10
+    pak_read_addr_test(0x0400u);  // block 32   -> 20
+    pak_read_addr_test(0x7FE0u);  // block 1023 -> FF
+
+    printf("===== END MULTI-ADDRESS TEST =====\n\n");
+}
+
+static bool pak_read_expect_byte(uint16_t block_addr, uint8_t expected_byte) {
+    uint16_t aligned = (uint16_t)(block_addr & 0xFFE0u);
+    uint16_t tx_addr =
+        (uint16_t)(aligned | fake_console_address_crc(aligned));
+
+    uint8_t cmd[3] = {
+        CMD_PAK_READ,
+        (uint8_t)(tx_addr >> 8),
+        (uint8_t)(tx_addr & 0xFFu),
+    };
+
+    uint8_t reply[33] = {0};
+    uint8_t expected_crc = 0u;
+    uint32_t raw_crc_word = 0u;
+
+    bool ok = joybus_transaction_pak_read(
+        cmd,
+        sizeof(cmd),
+        reply,
+        &expected_crc,
+        &raw_crc_word
+    );
+
+    delay_auto_after_pak_command();
+
+    if (!ok) {
+        printf("  READBACK FAIL: timeout at %04X\n", aligned);
+        return false;
+    }
+
+    bool data_ok = true;
+    for (uint i = 0u; i < 32u; i++) {
+        if (reply[i] != expected_byte) {
+            data_ok = false;
+            break;
+        }
+    }
+
+    bool crc_ok = reply[32] == expected_crc;
+
+    printf(
+        "  READBACK %04X: first=%02X crc=%02X expected_crc=%02X raw=%08lX %s\n",
+        aligned,
+        reply[0],
+        reply[32],
+        expected_crc,
+        (unsigned long)raw_crc_word,
+        (data_ok && crc_ok) ? "PASS" : "FAIL"
+    );
+
+    if (!data_ok || !crc_ok) {
+        printf("  DATA:");
+        for (uint i = 0u; i < 32u; i++) {
+            printf(" %02X", reply[i]);
+        }
+        printf("\n");
+    }
+
+    return data_ok && crc_ok;
+}
+
+static void pak_write_addr_test(uint16_t block_addr, uint8_t fill_byte) {
+    uint16_t aligned = (uint16_t)(block_addr & 0xFFE0u);
+    uint16_t tx_addr =
+        (uint16_t)(aligned | fake_console_address_crc(aligned));
+
+    uint8_t cmd[35];
+    cmd[0] = CMD_PAK_WRITE;
+    cmd[1] = (uint8_t)(tx_addr >> 8);
+    cmd[2] = (uint8_t)(tx_addr & 0xFFu);
+
+    for (uint i = 0u; i < 32u; i++) {
+        cmd[3u + i] = fill_byte;
+    }
+
+    uint8_t expected_ack = fake_console_mempak_crc8(&cmd[3]);
+    uint32_t ack_word = 0u;
+
+    printf(
+        "PAK WRITE ADDR %04X TX: 03 %02X %02X + 32x%02X | expected ACK %02X\n",
+        aligned,
+        cmd[1],
+        cmd[2],
+        fill_byte,
+        expected_ack
+    );
+
+    bool ack_ok = joybus_transaction_bytes(cmd, sizeof(cmd), 8u, &ack_word);
+    delay_auto_after_pak_command();
+
+    if (!ack_ok) {
+        printf("  WRITE FAIL: ACK timeout\n");
+        return;
+    }
+
+    uint8_t received_ack = (uint8_t)(ack_word & 0xFFu);
+
+    printf(
+        "  WRITE ACK: %02X expected %02X %s\n",
+        received_ack,
+        expected_ack,
+        (received_ack == expected_ack) ? "PASS" : "FAIL"
+    );
+
+    // Give the bridge core handling pending writes a short window before readback.
+    sleep_ms(10);
+
+    bool readback_ok = pak_read_expect_byte(aligned, fill_byte);
+
+    if (received_ack == expected_ack && readback_ok) {
+        printf("  WRITE+READBACK PASS\n");
+    } else {
+        printf("  WRITE+READBACK FAIL\n");
+    }
+}
+
+static void pak_multi_address_write_test(void) {
+    printf("\n===== MULTI-ADDRESS CONTROLLER PAK WRITE/READBACK TEST =====\n");
+    printf("This modifies the Pak image currently loaded in Pico RAM.\n");
+    printf("Do not click Save from Pico unless you intentionally want to save these test bytes.\n\n");
+
+    pak_write_addr_test(0x0060u, 0xA3u);  // block 3
+    pak_write_addr_test(0x0120u, 0xB4u);  // block 9
+    pak_write_addr_test(0x07E0u, 0xC5u);  // block 63
+    pak_write_addr_test(0x7FC0u, 0xD6u);  // block 1022
+
+    printf("===== END MULTI-ADDRESS WRITE/READBACK TEST =====\n\n");
+}
+
 static void pak_write_test_once(void) {
     uint8_t cmd[35];
     cmd[0] = CMD_PAK_WRITE;
@@ -628,6 +875,16 @@ static void service_terminal(void) {
             case 'r':
             case 'R':
                 pak_read_test_once();
+                break;
+
+            case 'm':
+            case 'M':
+                pak_multi_address_read_test();
+                break;
+
+            case 'z':
+            case 'Z':
+                pak_multi_address_write_test();
                 break;
 
             case 'w':
