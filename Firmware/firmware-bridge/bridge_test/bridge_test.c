@@ -210,6 +210,8 @@ static joybus_port_runtime_t joybus_runtime[4];
 // used by real-time Joybus Pak read/write commands.
 static uint8_t mempak[IMPLEMENTED_PORT_COUNT][MEMPAK_SIZE_BYTES]
     __attribute__((aligned(4)));
+static const uint8_t mempak_zero_block[MEMPAK_BLOCK_SIZE]
+    __attribute__((aligned(4))) = {0};
 static uint8_t pak_dirty_map[IMPLEMENTED_PORT_COUNT][MEMPAK_DIRTY_MAP_BYTES]
     __attribute__((aligned(4)));
 static uint8_t pak_response_buffer[IMPLEMENTED_PORT_COUNT][PAK_READ_REPLY_BYTES]
@@ -1540,11 +1542,20 @@ static void service_joybus_port(uint port_index) {
             uint16_t offset = mempak_aligned_offset(pak_address);
             const uint8_t *read_data = NULL;
 
-            if (valid_address &&
-                pak_is_mounted(port_index) &&
-                ((uint32_t)offset + MEMPAK_BLOCK_SIZE <= MEMPAK_SIZE_BYTES)) {
-                __dmb();
-                read_data = &mempak[port_index][offset];
+            if (valid_address && pak_is_mounted(port_index)) {
+                if ((uint32_t)offset + MEMPAK_BLOCK_SIZE <= MEMPAK_SIZE_BYTES) {
+                    __dmb();
+                    read_data = &mempak[port_index][offset];
+                } else {
+                    // Mounted Controller Paks must still answer the accessory
+                    // probe area (0x8000+) as present. Games such as Road Rash
+                    // can write/read 0x8000 to distinguish Memory Pak from
+                    // Rumble Pak. Returning data == NULL would send the
+                    // no-accessory CRC (0xFF) and make those games conclude
+                    // that no Pak is installed. A real Memory Pak returns
+                    // 32 zero bytes with the normal data CRC (0x00).
+                    read_data = mempak_zero_block;
+                }
             } else if (!valid_address) {
                 jb_pak_addr_crc_bad++;
             }
@@ -1566,13 +1577,18 @@ static void service_joybus_port(uint port_index) {
 
         bool valid_address = mempak_address_crc_valid(pak_address);
         uint16_t offset = mempak_aligned_offset(pak_address);
+        bool pak_mounted = pak_is_mounted(port_index);
         bool write_in_range =
             ((uint32_t)offset + MEMPAK_BLOCK_SIZE <= MEMPAK_SIZE_BYTES);
+        bool write_probe_area =
+            valid_address && pak_mounted && !write_in_range;
         bool write_allowed =
-            valid_address && pak_is_mounted(port_index) && write_in_range;
+            valid_address && pak_mounted && write_in_range;
+        bool write_ack_present =
+            write_allowed || write_probe_area;
 
         uint8_t write_crc = mempak_data_crc8(&extra[2]);
-        uint8_t ack_crc = write_allowed
+        uint8_t ack_crc = write_ack_present
             ? write_crc
             : (uint8_t)(write_crc ^ 0xFFu);
 
@@ -1580,6 +1596,10 @@ static void service_joybus_port(uint port_index) {
             jb_pak_addr_crc_bad++;
         }
 
+        // Mounted high-address probe writes (0x8000+) are acknowledged like a
+        // present Controller Pak but are not stored in the 32 KB Pak SRAM.
+        // This matches games that probe this area to distinguish Memory Pak
+        // from Rumble Pak without corrupting real save data.
         // Same final stop-bit guard as Pak reads. This replaces the old 35 us
         // write delay with a real-console-safe, faster reply start.
         busy_wait_us(4);

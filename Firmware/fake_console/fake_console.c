@@ -91,6 +91,7 @@ static void print_help(void) {
     printf("  p  send one poll command (0x01)\n");
     printf("  r  send one Pak read command: 0x02 + address\n");
     printf("  m  run multi-address Controller Pak read test\n");
+    printf("  u  run Controller Pak 0x8000 probe test\n");
     printf("  z  run multi-address Controller Pak write/readback test\n");
     printf("  w  send one Pak write command: 0x03 + address + 32 bytes\n");
     printf("  s  print status\n");
@@ -735,6 +736,154 @@ static void pak_multi_address_write_test(void) {
     printf("===== END MULTI-ADDRESS WRITE/READBACK TEST =====\n\n");
 }
 
+static void pak_probe_8000_test(void) {
+    uint16_t aligned = 0x8000u;
+    uint16_t tx_addr =
+        (uint16_t)(aligned | fake_console_address_crc(aligned));
+
+    uint8_t write_cmd[35];
+    write_cmd[0] = CMD_PAK_WRITE;
+    write_cmd[1] = (uint8_t)(tx_addr >> 8);
+    write_cmd[2] = (uint8_t)(tx_addr & 0xFFu);
+
+    for (uint i = 0u; i < 32u; i++) {
+        write_cmd[3u + i] = 0xFEu;
+    }
+
+    uint8_t expected_write_crc = fake_console_mempak_crc8(&write_cmd[3]);
+
+    printf("\n===== CONTROLLER PAK 0x8000 PROBE TEST =====\n");
+    printf(
+        "PAK PROBE WRITE TX: 03 %02X %02X + 32xFE | expected ACK %02X\n",
+        write_cmd[1],
+        write_cmd[2],
+        expected_write_crc
+    );
+
+    uint32_t ack_word = 0u;
+    bool ack_ok = joybus_transaction_bytes(
+        write_cmd,
+        sizeof(write_cmd),
+        8u,
+        &ack_word
+    );
+
+    delay_auto_after_pak_command();
+
+    uint8_t ack_low = (uint8_t)(ack_word & 0xFFu);
+    uint8_t ack_high = (uint8_t)((ack_word >> 24) & 0xFFu);
+    uint8_t ack = ack_low;
+
+    if (ack_low != expected_write_crc && ack_high == expected_write_crc) {
+        ack = ack_high;
+    }
+
+    if (!ack_ok) {
+        printf("  WRITE FAIL: ACK timeout\n");
+    } else {
+        printf(
+            "  WRITE ACK: %02X expected %02X raw=%08lX %s\n",
+            ack,
+            expected_write_crc,
+            (unsigned long)ack_word,
+            ack == expected_write_crc ? "PASS" : "FAIL"
+        );
+    }
+
+    uint8_t read_cmd[3] = {
+        CMD_PAK_READ,
+        (uint8_t)(tx_addr >> 8),
+        (uint8_t)(tx_addr & 0xFFu),
+    };
+
+    uint8_t reply[33] = {0};
+    uint8_t expected_read_crc = 0u;
+    uint32_t raw_crc_word = 0u;
+
+    printf(
+        "PAK PROBE READ TX: 02 %02X %02X | expected 32x00 + CRC 00\n",
+        read_cmd[1],
+        read_cmd[2]
+    );
+
+    bool read_ok = joybus_transaction_pak_read(
+        read_cmd,
+        sizeof(read_cmd),
+        reply,
+        &expected_read_crc,
+        &raw_crc_word
+    );
+
+    delay_auto_after_pak_command();
+
+    bool zeros_ok = true;
+
+    if (!read_ok) {
+        printf("  READ FAIL: timeout\n");
+    } else {
+        printf("  DATA:");
+        for (uint i = 0u; i < 32u; i++) {
+            printf(" %02X", reply[i]);
+            if (reply[i] != 0x00u) {
+                zeros_ok = false;
+            }
+        }
+        printf("\n");
+        printf(
+            "  CRC: %02X expected 00 raw=%08lX\n",
+            reply[32],
+            (unsigned long)raw_crc_word
+        );
+    }
+
+    uint16_t block0_addr = fake_console_address_crc(0x0000u);
+    uint8_t block0_cmd[3] = {
+        CMD_PAK_READ,
+        (uint8_t)(block0_addr >> 8),
+        (uint8_t)(block0_addr & 0xFFu),
+    };
+    uint8_t block0_reply[33] = {0};
+    uint8_t block0_expected_crc = 0u;
+    uint32_t block0_raw_crc = 0u;
+
+    bool block0_ok = joybus_transaction_pak_read(
+        block0_cmd,
+        sizeof(block0_cmd),
+        block0_reply,
+        &block0_expected_crc,
+        &block0_raw_crc
+    );
+
+    delay_auto_after_pak_command();
+
+    bool block0_was_not_overwritten_by_probe = true;
+
+    if (!block0_ok) {
+        printf("  BLOCK0 CHECK FAIL: timeout\n");
+        block0_was_not_overwritten_by_probe = false;
+    } else {
+        bool block0_all_fe = true;
+        for (uint i = 0u; i < 32u; i++) {
+            if (block0_reply[i] != 0xFEu) {
+                block0_all_fe = false;
+                break;
+            }
+        }
+        block0_was_not_overwritten_by_probe = !block0_all_fe;
+        printf(
+            "  BLOCK0 NOT 32xFE: %s\n",
+            block0_was_not_overwritten_by_probe ? "PASS" : "FAIL"
+        );
+    }
+
+    bool crc_ok = read_ok && reply[32] == 0x00u && expected_read_crc == 0x00u;
+    bool pass = ack_ok && ack == expected_write_crc && read_ok && zeros_ok &&
+        crc_ok && block0_was_not_overwritten_by_probe;
+
+    printf("  PROBE RESULT: %s\n", pass ? "PASS" : "FAIL");
+    printf("===== END CONTROLLER PAK 0x8000 PROBE TEST =====\n\n");
+}
+
 static void pak_write_test_once(void) {
     uint8_t cmd[35];
     cmd[0] = CMD_PAK_WRITE;
@@ -890,6 +1039,11 @@ static void service_terminal(void) {
             case 'w':
             case 'W':
                 pak_write_test_once();
+                break;
+
+            case 'u':
+            case 'U':
+                pak_probe_8000_test();
                 break;
 
             case 's':
