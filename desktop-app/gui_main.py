@@ -62,6 +62,9 @@ from n64_link import (
     parse_error,
 )
 
+# Status-bar attribution shown on every main-window session
+APP_CREDIT_LINE = "Idea: N4t3_D4wgGamer  ·  Created by: ChipVista"
+
 
 @dataclass
 class PortRuntime:
@@ -896,9 +899,11 @@ class MainWindow(QMainWindow):
             "will determine available ports."
         )
 
-        self.creator_label = QLabel("Developed by ChipVista")
+        self.creator_label = QLabel(APP_CREDIT_LINE)
+        self.creator_label.setObjectName("appCreditLabel")
         self.creator_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.creator_label.setStyleSheet("padding-right: 12px;")
+        self.creator_label.setToolTip(APP_CREDIT_LINE)
         self.statusBar().addPermanentWidget(self.creator_label)
 
         # Supervisor-approved latency test:
