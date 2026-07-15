@@ -1,0 +1,6 @@
+N64 USB Controller Bridge - Credits
+
+Idea: N4t3_D4wgGamer
+Created by: ChipVista
+
+This credit line must remain visible in the finalized GUI/package unless changed by the client in writing.
