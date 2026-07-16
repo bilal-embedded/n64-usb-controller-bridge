@@ -41,7 +41,7 @@ Controller Pak test flow
 
 Recommended acceptance games
 - Mario Kart 64
-- One second Controller Pak-supporting game, if available
+- A second Controller Pak-supporting game, if available
 
 Troubleshooting
 - If the GUI does not connect, rescan COM ports and confirm the Pico is flashed.
@@ -49,3 +49,4 @@ Troubleshooting
 - If a Controller Pak is not detected, power off the N64, Load to Pico again, then power/reset the console.
 - If a first-use format prompt appears, document it in the sign-off checklist.
 - If a save is created in-game, always click Save from Pico before closing the GUI.
+

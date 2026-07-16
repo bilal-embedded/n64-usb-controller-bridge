@@ -333,7 +333,7 @@ Pico SDK 2.2.0
 Install Python dependencies:
 
 ```bat
-cd /d "C:\Users\ChipVista-1\OneDrive - ChipVista\Projects\N64 Controller"
+rem Run from the repository root
 py -3.13 -m pip install -r requirements.txt
 ```
 
@@ -342,7 +342,7 @@ py -3.13 -m pip install -r requirements.txt
 ## Run Desktop App from Source
 
 ```bat
-cd /d "C:\Users\ChipVista-1\OneDrive - ChipVista\Projects\N64 Controller\desktop-app"
+cd desktop-app
 py -3.13 gui_main.py
 ```
 
@@ -351,7 +351,7 @@ py -3.13 gui_main.py
 ## Build Windows EXE
 
 ```bat
-cd /d "C:\Users\ChipVista-1\OneDrive - ChipVista\Projects\N64 Controller"
+rem Run from the repository root
 
 .\.venv-release\Scripts\python.exe -m pytest desktop-app\tests -q
 
@@ -360,7 +360,7 @@ rmdir /S /Q "desktop-app\dist" 2>nul
 rmdir /S /Q "%LOCALAPPDATA%\N64_USB_Controller_Bridge_build" 2>nul
 rmdir /S /Q "%LOCALAPPDATA%\N64_USB_Controller_Bridge_spec" 2>nul
 
-cd /d "C:\Users\ChipVista-1\OneDrive - ChipVista\Projects\N64 Controller\desktop-app"
+cd desktop-app
 
 "..\.venv-release\Scripts\python.exe" -m PyInstaller --clean --noconfirm --onefile --windowed --noupx --name "N64_USB_Controller_Bridge" --workpath "%LOCALAPPDATA%\N64_USB_Controller_Bridge_build" --specpath "%LOCALAPPDATA%\N64_USB_Controller_Bridge_spec" --distpath "dist" "gui_main.py"
 ```
@@ -378,7 +378,7 @@ desktop-app/dist/N64_USB_Controller_Bridge.exe
 Open the firmware project in VS Code:
 
 ```bat
-code "C:\Users\ChipVista-1\OneDrive - ChipVista\Projects\N64 Controller\Firmware\firmware-bridge\bridge_test"
+code Firmware\firmware-bridge\bridge_test
 ```
 
 Use the Raspberry Pi Pico extension:
@@ -404,7 +404,7 @@ When flashing, disconnect any fake-console Pico so the wrong board is not flashe
 Desktop tests:
 
 ```bat
-cd /d "C:\Users\ChipVista-1\OneDrive - ChipVista\Projects\N64 Controller"
+rem Run from the repository root
 py -3.13 -m pytest desktop-app\tests -q
 ```
 
