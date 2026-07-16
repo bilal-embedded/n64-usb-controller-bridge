@@ -1,0 +1,9 @@
+N64 USB Controller Bridge - Version Information
+
+App version: TBD
+Firmware version: TBD
+Git commit hash: TBD
+Build date: TBD
+Release label: N64 Final M1
+
+Fill this file during final packaging after the EXE and UF2 are built from the release commit.

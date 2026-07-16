@@ -1,0 +1,25 @@
+N64 USB Controller Bridge - M1 Limitations
+
+This M1 package finalizes the current N64 bridge release within the agreed software and budget limits.
+
+Included
+- Four physical N64 Joybus ports on one Pico bridge.
+- Desktop GUI for keyboard and USB gamepad mapping.
+- Per-port enable and device assignment workflow.
+- Controller Pak mount/load/save workflow using .mpk files.
+- Final GUI credits:
+  Idea: N4t3_D4wgGamer
+  Created by: ChipVista
+
+Known limitations / deferred items
+- Transfer Pak is not included in M1.
+- VRU / Hey You, Pikachu! voice path is not included in M1.
+- Audio jack output is not included in M1.
+- Full N64 Rumble Pak productization is not included in M1.
+- GameCube support is not included in M1; it belongs to M2 and M3.
+- Unlimited game-matrix testing is not part of M1. M1 uses representative real-console tests.
+- If a game asks to format or repair a Controller Pak on first use, that behavior should be documented during acceptance testing.
+- The user must click Save from Pico after in-game saving to persist the updated .mpk file back to disk.
+
+Firmware / package note
+The Pico runs one firmware image at a time. This M1 package is the N64 firmware release. Future GameCube firmware will be a separate .uf2 image.

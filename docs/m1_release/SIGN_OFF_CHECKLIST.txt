@@ -1,0 +1,51 @@
+N64 USB Controller Bridge - M1 Client Sign-Off Checklist
+
+Environment
+[ ] Windows PC with packaged EXE
+[ ] Bridge Pico flashed with release bridge_test.uf2
+[ ] Real N64 console available
+[ ] At least one Controller Pak-supporting cartridge available
+[ ] Mario Kart 64 preferred for Controller Pak test
+
+Basic four-port controller
+[ ] GUI launches successfully
+[ ] GUI connects to Pico
+[ ] HELLO succeeds; GUI shows firmware version and available ports
+[ ] Port 1 keyboard or gamepad controls work in-game on real N64
+[ ] Port 2 responds independently if wired/tested
+[ ] Port 3 responds independently if wired/tested
+[ ] Port 4 responds independently if wired/tested
+[ ] Disconnecting the GUI stops controller influence safely
+[ ] Reconnecting the GUI resumes normal operation
+
+Controller Pak
+[ ] N64 powered OFF before loading Pak file
+[ ] .mpk file selected in GUI
+[ ] Load to Pico clicked
+[ ] GUI shows mounted/uploaded status
+[ ] N64 powered ON or reset after Load to Pico
+[ ] Game detects Controller Pak
+[ ] If prompted to repair/format on first use, result documented
+[ ] In-game save created
+[ ] Save from Pico clicked after in-game save
+[ ] .mpk file updated on disk
+[ ] GUI closed and reopened
+[ ] Same .mpk file reloaded with Load to Pico
+[ ] Saved data confirmed still present in game
+[ ] Second Pak-supporting game tested if available
+
+Product polish
+[ ] Credits visible in GUI:
+    Idea: N4t3_D4wgGamer
+    Created by: ChipVista
+[ ] README/test steps present
+[ ] Limitations document present
+[ ] Version information present
+[ ] Package is labeled as finalized N64 M1 release
+[ ] Any remaining limitation accepted in writing by client
+
+Client acceptance
+Client name:
+Date:
+Accepted: Yes / No
+Notes:
